@@ -1,0 +1,33 @@
+# Build output
+/target
+/dist
+
+# The original Windows program this project replaces.
+# It is not ours to publish; the new app does not need it.
+/bios
+
+# Craft Anything working records (private notes, captures, transcripts)
+/craft.json
+/feed.json
+/questions.json
+/usage.json
+/assets.json
+/transcript.json
+/extract-transcript.json
+/agent-session.jsonl
+/build-activity.log
+/build-activity.old.log
+/investigation.cany
+/inbox/
+/checks/
+/capture/
+/reference/
+/attachments/
+/pinned/
+
+# Editor and OS clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

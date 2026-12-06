@@ -1,0 +1,360 @@
+//! Built-in knowledge base: plain-language explanations of firmware topics,
+//! safe-practice guidance and a glossary. No network access, all offline.
+
+pub struct Article {
+    pub title: &'static str,
+    pub category: &'static str,
+    pub summary: &'static str,
+    pub body: &'static [&'static str],
+}
+
+pub struct Term {
+    pub term: &'static str,
+    pub meaning: &'static str,
+}
+
+pub const CATEGORIES: &[&str] = &[
+    "Basics", "Layout", "Hardware", "Flashing", "Recovery", "Security", "Privacy", "Workflow",
+];
+
+pub const ARTICLES: &[Article] = &[
+    Article {
+        title: "What a BIOS image actually is",
+        category: "Basics",
+        summary: "A firmware dump is a byte-for-byte copy of the chip that starts your machine.",
+        body: &[
+            "The chip on the mainboard holds the first code a computer runs. A dump (often called a BIOS file, a bin or a ROM) is a copy of every byte on that chip, in order.",
+            "Because it is an exact copy, its size matches the chip: 2, 4, 8, 16 or 32 megabytes are the common sizes. A file that is not close to one of those sizes is usually an update package, not a raw dump.",
+            "Inside the dump there are areas with different jobs: setup code, settings storage, a service processor image, and on many machines a network controller area.",
+            "This app only reads the file you open. It never talks to the chip, and it never writes to your hardware.",
+        ],
+    },
+    Article {
+        title: "Legacy BIOS versus UEFI",
+        category: "Basics",
+        summary: "Old firmware was one block of code; modern firmware is a small filesystem.",
+        body: &[
+            "Older machines used a single compressed blob with a 16-bit boot block at the very end of the chip.",
+            "Modern machines use UEFI, which stores many small files inside containers called firmware volumes. Each file has its own identifier, type and checksum.",
+            "That is why this app shows a tree for UEFI images: volumes at the top, then the files inside them.",
+            "An image can contain both: a UEFI body plus a compatibility module that behaves like the old BIOS.",
+        ],
+    },
+    Article {
+        title: "Reading the region map",
+        category: "Layout",
+        summary: "Intel-style images start with a descriptor that names each area of the chip.",
+        body: &[
+            "On most Intel-based machines the first 4 kilobytes of the chip are a flash descriptor: a small table that says where each region starts and ends.",
+            "Typical regions are Descriptor, BIOS, Management Engine, Gigabit Ethernet, Platform Data, and on newer parts several Embedded Controller or Innovation Engine areas.",
+            "A region whose end is before its start is marked unused. The app hides those and warns when a region runs past the end of the file.",
+            "AMD-based and Apple machines have no such descriptor, so the whole file is treated as one BIOS region.",
+        ],
+    },
+    Article {
+        title: "Which region holds your serial number",
+        category: "Layout",
+        summary: "Service data usually lives in a small settings area, not in the main code.",
+        body: &[
+            "Serial numbers, model names and UUIDs are normally kept in a non-volatile settings store inside the BIOS region.",
+            "When a board is repaired and the chip is replaced, that store is often the only part that needs to be carried across from the old chip.",
+            "The app's text search shows readable strings with their position, which is the quickest way to see whether an image still carries identity data.",
+            "Treat any identity data you find as personal information: do not publish dumps that contain it.",
+        ],
+    },
+    Article {
+        title: "Making a backup before anything else",
+        category: "Flashing",
+        summary: "Two matching reads of the original chip are the only safety net that works.",
+        body: &[
+            "Read the chip twice with your programmer and compare both files. If they differ, the clip is not making good contact and nothing you flash will be reliable.",
+            "This app's compare screen does exactly that comparison and lists every block that differs.",
+            "Keep the backup somewhere other than the machine you are working on.",
+            "Only after two identical reads should you consider writing anything.",
+        ],
+    },
+    Article {
+        title: "Why a write can be refused",
+        category: "Flashing",
+        summary: "Protected ranges, descriptor permissions and a locked configuration all block writes.",
+        body: &[
+            "The descriptor carries permission bits that say which part of the system may write to which region. A locked descriptor stops software updates to the Management Engine area.",
+            "Protected range registers set by the running firmware can also refuse writes while the machine is on.",
+            "An external programmer with the machine powered off ignores all of that, which is why hardware flashing is the fallback when software flashing fails.",
+            "Vendor-signed firmware still has to be valid, so a hardware write does not let you run arbitrary code on a machine with verified boot.",
+        ],
+    },
+    Article {
+        title: "Recovering a machine that will not start",
+        category: "Recovery",
+        summary: "Most vendors keep an emergency path that reads a named file from a USB stick.",
+        body: &[
+            "Many desktops and laptops look for a specific file name on a FAT32 stick when a key combination is held at power on.",
+            "The file name and the key combination differ per vendor; the device list in this app records the ones that are publicly documented.",
+            "If no emergency path exists, the chip has to be written with an external programmer.",
+            "Before any recovery attempt, check the image you intend to write: the app shows the size, the volumes and the warnings it found.",
+        ],
+    },
+    Article {
+        title: "Signatures, keys and verified boot",
+        category: "Security",
+        summary: "Modern firmware checks itself, so edited images are often rejected.",
+        body: &[
+            "Boot Guard and similar schemes store a key fingerprint in the chipset. Firmware that does not match is refused before it runs.",
+            "Secure Boot works a level higher: it checks the operating system loader, not the firmware itself.",
+            "Because of this, editing a modern image usually produces something that will not boot. Use this app to understand an image, not to defeat its protections.",
+            "If a machine is locked by a vendor service password, the lawful route is the vendor or an authorised repairer.",
+        ],
+    },
+    Article {
+        title: "A safe way to work",
+        category: "Workflow",
+        summary: "Open, inspect, extract, compare, and keep notes of every step.",
+        body: &[
+            "Open the image and read the overview: size, detected type, vendor hints and warnings.",
+            "Look at the region map and the volume tree to see what the image is made of.",
+            "Extract only the regions you need; every extraction writes a new file and never changes the original.",
+            "Compare any modified file against your backup before you consider writing it anywhere.",
+            "Export the report so you have a record of what the image looked like on the day you worked on it.",
+        ],
+    },
+    Article {
+        title: "Chip sizes, packages and clips",
+        category: "Workflow",
+        summary: "Most firmware chips are 8-pin SPI parts in one of two package styles.",
+        body: &[
+            "SOIC-8 is the wide surface-mount package a test clip fits easily. WSON-8 is a flat package with no legs, where a clip usually will not grip.",
+            "Chips of 1.8 volts and 3.3 volts both exist. Using the wrong voltage can destroy the part, so read the number printed on the chip first.",
+            "Larger boards sometimes use two chips; the firmware is then split across both.",
+            "The app reports the file size so you can check it against the chip you actually have.",
+        ],
+    },
+    Article {
+        title: "Update packages versus raw dumps",
+        category: "Basics",
+        summary: "An update file is not the same thing as a copy of the chip, even when both end in .bin.",
+        body: &[
+            "A raw dump is a byte-for-byte copy of the whole chip: descriptor, BIOS, management engine and settings areas together.",
+            "A vendor update is usually an executable or a cabinet that contains one or more firmware pieces, sometimes compressed, sometimes wrapped in a capsule with a header.",
+            "Writing an update file directly to a chip rarely works: it is often smaller, and it may not include the descriptor or the settings store.",
+            "Use the stock builder to pull a candidate out of a package, then check its size and region map before treating it as a full image.",
+        ],
+    },
+    Article {
+        title: "Checksums, hashes and signatures",
+        category: "Basics",
+        summary: "A checksum catches damage; a hash identifies a file; a signature decides whether firmware may run.",
+        body: &[
+            "A checksum is a small number calculated from the bytes. Firmware volumes store one so the next stage can notice accidental corruption.",
+            "A hash such as SHA-256 is a long fingerprint. Two files with the same fingerprint are identical, which is why a backup is often recorded by its hash.",
+            "A signature is different: it proves the image came from a key the machine trusts. Editing an image breaks the signature even when every checksum is repaired.",
+            "This app can show checksums and rebuild volume checksums, but it cannot create a vendor signature. Do not expect a signed machine to accept an edited image.",
+        ],
+    },
+    Article {
+        title: "AMD and Apple firmware layouts",
+        category: "Layout",
+        summary: "Not every machine starts with an Intel descriptor.",
+        body: &[
+            "AMD platforms usually put a directory table near the start of the chip and keep the BIOS in one large region. There is no Intel flash descriptor, so the region screen may show nothing.",
+            "Apple Intel Macs use an EFI layout with its own containers and a firmware map. Identity, lock state and boot policy live in dedicated variables.",
+            "Treat an unknown layout as a single image: use the text search, the volume tree and the compare screen instead of relying on region names.",
+            "When in doubt, compare a known-good dump of the same model against the one you are examining.",
+        ],
+    },
+    Article {
+        title: "Dual-chip and split firmware",
+        category: "Layout",
+        summary: "Some boards keep two copies, or split the firmware across two chips.",
+        body: &[
+            "A dual-BIOS board holds a main image and a backup. The backup may be a full copy or only the BIOS region.",
+            "A split design puts the system firmware on one chip and the embedded controller or a second BIOS on another. A single dump then looks incomplete.",
+            "Before replacing a chip, read every firmware chip on the board and label the files by chip position.",
+            "This app can split a combined dump at a detected BIOS volume, but it cannot tell which physical chip a region came from.",
+        ],
+    },
+    Article {
+        title: "Settings stores: NVRAM, DMI and SMBIOS",
+        category: "Layout",
+        summary: "Serial numbers, boot entries and setup options live in small stores, not in the main code.",
+        body: &[
+            "NVRAM is the variable store used by UEFI. It holds boot entries, setup options and sometimes a setup password flag.",
+            "DMI and SMBIOS tables hold the machine's identity: manufacturer, model, serial number and UUID. Some vendors keep a second copy in a protected area.",
+            "Clearing NVRAM resets settings but does not change the firmware code. Replacing identity text changes only the bytes you name, and the image keeps its size.",
+            "Keep a copy of any identity data before you change it; it is often needed for warranty or service records.",
+        ],
+    },
+    Article {
+        title: "The Management Engine, in plain words",
+        category: "Security",
+        summary: "A small computer inside the chipset that runs beside the main processor.",
+        body: &[
+            "Intel calls it the Management Engine; older or smaller versions are TXE and CSME. It has its own firmware, stored in its own region.",
+            "It provides remote management, boot measurement and some power features. It keeps running while the main processor is off in low-power states.",
+            "Disabling it is a common repair and privacy request. The usual method sets a strap bit that tells the chipset to hold the engine in reset at boot.",
+            "Erasing the region without a matching replacement can stop the machine from starting, so always build a new file and keep the original.",
+            "Vendors increasingly sign the engine firmware. On those machines the strap method may be ignored, and the app says so instead of promising a result.",
+        ],
+    },
+    Article {
+        title: "1.8 V and 3.3 V chips: the adapter rule",
+        category: "Hardware",
+        summary: "The most common way to destroy a firmware chip is to power it at the wrong voltage.",
+        body: &[
+            "A 3.3 V programmer connected directly to a 1.8 V part can damage it immediately. Use a proper 1.8 V adapter, not a resistor divider.",
+            "The voltage is printed on the chip or encoded in the part number. Check it with a magnifier before attaching a clip.",
+            "Some programmers detect the voltage automatically; many cheap ones do not. Never assume.",
+            "The chip reference in this app lists the voltage and the adapter each part needs.",
+        ],
+    },
+    Article {
+        title: "Reading the part number on a flash chip",
+        category: "Hardware",
+        summary: "The marking tells you the maker, capacity and often the voltage family.",
+        body: &[
+            "The first line is usually the maker and family, for example W25Q128 or MX25L128. The number in the middle is the capacity: 64 means 8 MB, 128 means 16 MB, 256 means 32 MB.",
+            "A suffix such as JV, F, C or E identifies the revision and package. It matters for timing and for programmer support.",
+            "A letter U or L in the family (MX25U, IS25WP, GD25LQ) usually means a low-voltage 1.8 V part.",
+            "The app's chip library lists common parts with capacity, voltage, package, JEDEC ID and erase geometry.",
+        ],
+    },
+    Article {
+        title: "Programmers, clips and good contact",
+        category: "Hardware",
+        summary: "Two identical reads prove the connection; one read proves nothing.",
+        body: &[
+            "A test clip only works on packages with accessible legs. WSON and BGA parts usually need the board removed or a different probe.",
+            "Clean the chip, seat the clip straight, and avoid powering the board while the programmer is attached.",
+            "Read twice and compare. A single flipped bit means the clip moved, the voltage sagged or the chip is failing.",
+            "If reads keep differing, lower the programmer speed and try again before assuming the chip is bad.",
+        ],
+    },
+    Article {
+        title: "Sharing a dump without leaking identity",
+        category: "Privacy",
+        summary: "A firmware dump is also a record of the machine and sometimes of the person who used it.",
+        body: &[
+            "Serial numbers, UUIDs, the Windows OEM key and network MAC addresses can all sit inside a dump.",
+            "Before posting an image for help, search the text view for serial, UUID, key and MAC patterns and remove or blank what you find.",
+            "Do not publish a dump from a machine you do not own or have permission to service.",
+            "The app can save a report with checksums and a region map, which is often enough to ask a question without sharing the whole image.",
+        ],
+    },
+    Article {
+        title: "What to do when a write fails",
+        category: "Recovery",
+        summary: "Stop, keep the backup, and separate a connection problem from a protected image.",
+        body: &[
+            "If verification fails, do not reboot and do not start another write. Read the chip again and compare it with the backup.",
+            "A mismatch right after a write usually means contact, voltage or a write-protected range. Re-seat the clip and check the descriptor permissions.",
+            "If software flashing is refused but the machine still starts, use the vendor's own recovery path before opening the case.",
+            "If the machine no longer starts, an external programmer writing the backup is the reliable route. Work on a copy and verify after writing.",
+        ],
+    },
+    Article {
+        title: "Legal and ethical boundaries",
+        category: "Workflow",
+        summary: "Repairing your own hardware is normal; bypassing someone else's security is not.",
+        body: &[
+            "Use this app on hardware you own or are authorised to service. Keep proof of ownership for machines you repair for other people.",
+            "Do not use it to remove activation, bypass paid features or defeat a security control on a machine you do not own.",
+            "Vendor firmware and logos remain the vendor's property. This app ships no vendor images, keys or private region libraries.",
+            "If a machine is locked by a vendor service password, the lawful route is the vendor or an authorised repairer.",
+        ],
+    },
+];
+
+pub const GLOSSARY: &[Term] = &[
+    Term { term: "Firmware volume", meaning: "A container inside a UEFI image that holds many small files." },
+    Term { term: "FFS file", meaning: "One item inside a firmware volume: a driver, a setting store or a compressed section." },
+    Term { term: "GUID", meaning: "A long identifier that names a firmware file or volume uniquely." },
+    Term { term: "Flash descriptor", meaning: "The small table at the start of Intel-style images that maps the regions." },
+    Term { term: "ME region", meaning: "The area holding the Management Engine, a service processor that runs beside the main CPU." },
+    Term { term: "GbE region", meaning: "A small area holding settings for an on-board Intel network controller, including its MAC address." },
+    Term { term: "NVRAM", meaning: "The settings store where firmware keeps options, serial numbers and boot entries." },
+    Term { term: "Capsule", meaning: "A wrapped update file with a header in front of the firmware body." },
+    Term { term: "Boot block", meaning: "The part of the firmware that starts first and can recover the rest." },
+    Term { term: "Checksum", meaning: "A short number computed from the bytes, used to notice accidental damage." },
+    Term { term: "SHA-256", meaning: "A fingerprint of a file; two files with the same fingerprint are the same file." },
+    Term { term: "SPI", meaning: "The simple wiring used between the chipset and the firmware chip." },
+    Term { term: "Programmer", meaning: "A small USB device that reads and writes a firmware chip directly." },
+    Term { term: "Boot Guard", meaning: "An Intel feature that refuses firmware which is not signed by the expected key." },
+    Term { term: "Secure Boot", meaning: "A check on the operating system loader, done by the firmware." },
+    Term { term: "Padding", meaning: "Filler bytes, usually all 0xFF, between the useful parts of an image." },
+    Term { term: "JEDEC ID", meaning: "Three bytes a flash chip returns to identify its maker and capacity." },
+    Term { term: "SOIC-8", meaning: "A surface-mount package with eight legs; a test clip can grip it." },
+    Term { term: "WSON-8", meaning: "A flat eight-pad package with no legs; a clip usually cannot grip it." },
+    Term { term: "1.8 V part", meaning: "A low-voltage flash chip that needs a 1.8 V adapter, not a 3.3 V programmer." },
+    Term { term: "HAP bit", meaning: "A strap bit that tells the chipset to hold the Management Engine in reset." },
+    Term { term: "TXE", meaning: "A smaller version of Intel's Management Engine used on low-power platforms." },
+    Term { term: "PTT", meaning: "Platform Trust Technology: firmware-based TPM functionality on some Intel systems." },
+    Term { term: "DMI", meaning: "Desktop Management Interface: the tables holding model, serial and UUID data." },
+    Term { term: "SMBIOS", meaning: "The standard structure that exposes machine identity to the operating system." },
+    Term { term: "FIT", meaning: "Intel's firmware interface table, used to describe and locate firmware components." },
+    Term { term: "EC", meaning: "Embedded controller: a small processor that handles keyboard, battery and power tasks." },
+    Term { term: "Coreboot", meaning: "An open-source firmware that replaces the vendor's initial boot code." },
+    Term { term: "Dual BIOS", meaning: "A board with a second firmware chip that can take over when the first fails." },
+    Term { term: "TPM", meaning: "Trusted Platform Module: a small security chip or firmware service that stores measurements and keys." },
+    Term { term: "Measured boot", meaning: "Recording a hash of each boot stage so a later stage can check what ran." },
+    Term { term: "Region permission", meaning: "A descriptor setting that says which component may read or write a region." },
+    Term { term: "Page program", meaning: "The smallest write operation a flash chip accepts, usually 256 bytes." },
+    Term { term: "Erase block", meaning: "The smallest erasable area, commonly 4 KB but 64 KB on some parts." },
+    Term { term: "4-byte addressing", meaning: "The mode a flash chip needs above 16 MB so every address can be reached." },
+    Term { term: "OROM", meaning: "Option ROM: firmware a card or controller runs during boot." },
+    Term { term: "Microcode", meaning: "A CPU update blob that the firmware loads at boot." },
+];
+
+/// Whether an article matches a search query (empty matches everything).
+pub fn matches(a: &Article, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    a.title.to_lowercase().contains(&q)
+        || a.summary.to_lowercase().contains(&q)
+        || a.category.to_lowercase().contains(&q)
+        || a.body.iter().any(|b| b.to_lowercase().contains(&q))
+}
+
+pub fn articles_in(category: &str) -> impl Iterator<Item = &'static Article> + '_ {
+    ARTICLES.iter().filter(move |a| a.category == category)
+}
+
+pub fn search(query: &str) -> Vec<&'static Article> {
+    ARTICLES.iter().filter(|a| matches(a, query)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_article_has_a_known_category() {
+        for a in ARTICLES {
+            assert!(
+                CATEGORIES.contains(&a.category),
+                "{} has an unknown category",
+                a.title
+            );
+            assert!(!a.body.is_empty());
+        }
+    }
+
+    #[test]
+    fn search_finds_by_word_and_falls_back_to_all() {
+        assert!(!search("descriptor").is_empty());
+        assert_eq!(search("   ").len(), ARTICLES.len());
+        assert!(search("zzzznotapresentword").is_empty());
+    }
+
+    #[test]
+    fn glossary_terms_are_unique() {
+        for (i, t) in GLOSSARY.iter().enumerate() {
+            assert!(
+                !GLOSSARY[..i].iter().any(|o| o.term == t.term),
+                "duplicate term {}",
+                t.term
+            );
+        }
+    }
+}
