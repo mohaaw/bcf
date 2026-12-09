@@ -3,6 +3,59 @@
 What changed in each version. Newest first. The version in `Cargo.toml` and the
 release tag (`v1.2.0`) must match.
 
+## Unreleased — 2026 HP/Dell/Lenovo + CSME upgrade
+
+Implements the findings in `docs/research/upgrade-2026-hp-dell-lenovo-me.md`
+(Sprints A–D, minus CLI mode). Version stays 1.2.0 until a release is cut.
+
+**New firmware identification**
+- CSME `$MN2`/`$MAN` manifest parser: exact version, build date, SVN, SKU
+  (CON/COR/SLM/CHR) and platform (H/LP/V/N) for ME/CSME 11–21. The manifest
+  is now the primary ME version source; text heuristics are the fallback.
+- Protection detection: HP Sure Start, Endpoint Security Controller, HP BID,
+  Absolute Computrace, Intel Boot Guard and AMI BIOS Guard (PFAT) markers
+  produce a prominent "protected platform" warning before any edit.
+- FIT (Firmware Interface Table) parser following the 0xFFFFFFC0 pointer:
+  microcode, startup ACM, Key/Boot Policy Manifests and other entries are
+  listed, with best-effort descriptor permission/protected-range readout.
+
+**Vendor packages, read statically (never executed)**
+- Dell HDR BIOS/ME blobs (02 02 70 02 / 20 20 80 0F) bounded by descriptor
+  regions, plain `.rcv` descriptor images, and Dell PFS containers/entries.
+- HP SoftPaq chain: 7z-SFX detection, nested Winflash/BIOSUpdate payloads,
+  AMI UCP `@AMI` modules with HP `XXX_MMmm` family/version parsing.
+- AMI PFAT (BIOS Guard) extractor: components bounded to the descriptor
+  BIOS-region size (the classic over-long-region bug), nested PFAT, trailing
+  OEM data, with a "merged ≠ flashable" warning.
+- Microsoft cabinets: stored and MSZIP folders decode offline (HP ROM.CAB,
+  fwupd `.cab`); LZX/Quantum cabinets are reported honestly as unsupported.
+- Lenovo InnoSetup / Insyde iFlash wrapper markers with static payload scan.
+
+**Tools**
+- VSS/VSS2 variable-store parser: structured settings view and targeted
+  clear-by-variable-name; password clearing now prefers the structured
+  store and keeps the heuristic as a labelled fallback.
+- ME service guidance is generation-aware (CSME 16+ VPD/donor/SKU advice,
+  protected-platform gate on ME erase in the Fix screen).
+- Region-aware dual-chip split (at region boundaries, not equal halves),
+  per-region file split, two-chip combine, and descriptor rebuild from a
+  donor — all always new-file outputs with warnings.
+- EC extraction v2 (KB9542, ITE IT82xx/IT85xx) sized/padded to the
+  descriptor EC region.
+- Structured SMBIOS parser for the identity view; read-only hex view with
+  region/volume/file overlay.
+
+**Reference data**
+- 2025-era families added: HP EliteBook X G1i/G1a, EliteBook 8 G1i, ZBook
+  Fury G11, OMEN 16/17 (2024–25); Dell Latitude 5430/7450/7650, Dell Pro
+  14/16, XPS 14 (9440)/16 (9640), Precision 5690, Inspiron 3530/5440;
+  Lenovo X1 Carbon G12/G13, T14 Gen 5/6, P14s Gen 5, ThinkBook 14/16 G7,
+  Legion 5/7 (2024–25), Yoga Slim 7i. Year ranges extended to 2026.
+- Four new guides (Sure Start, Dell BIOS_IMG.rcv recovery, LVFS/fwupd
+  capsules, CSME 16–21) and glossary terms (PFAT, BIOS Guard, DUP, LVFS,
+  BID, CSME, Sure Start, VSS).
+- Tests: 76 unit tests (up from 47), all with synthetic fixtures.
+
 ## 1.2.0 — the any-BIOS edition
 
 Completes the app for firmware from any major BIOS vendor.

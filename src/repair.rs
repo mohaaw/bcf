@@ -93,6 +93,18 @@ fn pch_strap_base(data: &[u8]) -> Option<usize> {
     Some(fpsba)
 }
 
+/// CSME-generation service guidance for this image (manifest-aware).
+fn cse_guidance(img: &FirmwareImage) -> Vec<String> {
+    let version = img.me_version.as_deref().unwrap_or("unknown version");
+    let major = crate::cse::major_of(version);
+    let protected = !img.protections.is_empty()
+        || img
+            .warnings
+            .iter()
+            .any(|w| w.contains("Protected platform"));
+    crate::cse::service_guidance(major, version, protected)
+}
+
 /// The ME region bounds (start, end) from the descriptor, if mapped.
 fn me_region(img: &FirmwareImage) -> Option<(usize, usize)> {
     img.regions
@@ -135,6 +147,7 @@ pub fn clean_me(img: &FirmwareImage, mode: MeMode) -> Outcome {
                 "This asks the ME to halt after start-up; it does not remove the ME firmware.".to_string(),
                 "On machines with Intel Boot Guard a changed descriptor may be rejected. Keep your backup.".to_string(),
             ];
+            warnings.extend(cse_guidance(img));
             if changes.is_empty() {
                 warnings
                     .push("The request bit was already set; the image is unchanged.".to_string());
@@ -188,9 +201,11 @@ pub fn clean_me(img: &FirmwareImage, mode: MeMode) -> Outcome {
                 },
                 data,
                 changes,
-                warnings: vec![
-                    "A blank ME region will not boot on its own. Write a clean ME dump for this model afterwards, or use the disable option instead.".to_string(),
-                ],
+                warnings: {
+                    let mut w = cse_guidance(img);
+                    w.push("A blank ME region will not boot on its own. Write a clean ME dump for this model afterwards, or use the disable option instead.".to_string());
+                    w
+                },
             }
         }
     }
@@ -271,6 +286,32 @@ pub fn scan_passwords(img: &FirmwareImage) -> Vec<PasswordHit> {
 /// bytes just after the name (where the stored value or hash usually sits).
 /// This is heuristic and vendor-dependent; the log lists exactly what changed.
 pub fn clear_passwords(img: &FirmwareImage) -> Outcome {
+    // Structured path first: when a VSS store is present and holds a
+    // variable with a password-like name, clear exactly that variable.
+    let vss_names: Vec<String> = crate::vss::variables(img)
+        .into_iter()
+        .map(|e| e.name)
+        .filter(|n| {
+            let low = n.to_lowercase();
+            low.contains("password")
+                || low.contains("supervisor")
+                || PASSWORD_MARKERS.iter().any(|m| m.eq_ignore_ascii_case(n))
+        })
+        .collect();
+    if !vss_names.is_empty() {
+        let mut out = crate::vss::clear_matching(img, &vss_names);
+        if out.changed {
+            out.summary.push_str(
+                " Structured VSS clear used; the heuristic marker blanking was not needed.",
+            );
+            out.warnings.push(
+                "If the password lives under a vendor-specific variable name, the heuristic marker clear remains the labelled best-effort fallback."
+                    .to_string(),
+            );
+            return out;
+        }
+    }
+    // Heuristic fallback (best-effort, clearly labelled as such).
     let hits = find_markers(&img.data);
     if hits.is_empty() {
         return Outcome::unchanged(
@@ -381,6 +422,62 @@ mod tests {
         // The value window just after the marker should now be zeroed.
         let vs = 0x200 + marker.len();
         assert!(out.data[vs..vs + 8].iter().all(|b| *b == 0x00));
+    }
+
+    #[test]
+    fn clear_passwords_prefers_structured_vss_variable() {
+        // Synthetic VSS2 store with an AdminPassword variable.
+        let mut data = vec![0u8; 0x4000];
+        let at = 0x1000usize;
+        data[at..at + 16].copy_from_slice(&crate::vss::VSS2_STORE_GUID);
+        data[at + 0x14] = 1;
+        let name = "AdminPassword";
+        let name_bytes: Vec<u8> = name
+            .chars()
+            .flat_map(|c| (c as u16).to_le_bytes())
+            .collect();
+        let value = [7u8, 7, 7, 7];
+        let entry_len = 0x20 + name_bytes.len() + value.len();
+        let aligned = (entry_len + 3) & !3;
+        let size = 0x1C + aligned;
+        data[at + 0x10..at + 0x14].copy_from_slice(&(size as u32).to_le_bytes());
+        let e = at + 0x1C;
+        data[e..e + 2].copy_from_slice(&0xAA55u16.to_le_bytes());
+        data[e + 2] = 0x3F;
+        data[e + 4..e + 8].copy_from_slice(&7u32.to_le_bytes());
+        data[e + 8..e + 12].copy_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        data[e + 12..e + 16].copy_from_slice(&(value.len() as u32).to_le_bytes());
+        data[e + 0x20..e + 0x20 + name_bytes.len()].copy_from_slice(&name_bytes);
+        data[e + 0x20 + name_bytes.len()..e + 0x20 + name_bytes.len() + value.len()]
+            .copy_from_slice(&value);
+        let img = analyze(data);
+        let out = clear_passwords(&img);
+        assert!(out.changed, "{}", out.summary);
+        assert!(
+            out.summary.contains("Structured VSS"),
+            "summary: {}",
+            out.summary
+        );
+        assert_eq!(out.data[e + 2], crate::vss::VARIABLE_DELETED);
+    }
+
+    #[test]
+    fn me_disable_on_protected_image_carries_guidance() {
+        let mut data = vec![0u8; 0x2000];
+        data[0x10..0x14].copy_from_slice(&DESC_SIG.to_le_bytes());
+        data[0x30..0x34].copy_from_slice(&0x04u32.to_le_bytes());
+        data[0x34..0x38].copy_from_slice(&(0x10u32 << 16).to_le_bytes());
+        let m = b"HP Sure Start";
+        data[0x800..0x800 + m.len()].copy_from_slice(m);
+        let img = analyze(data);
+        let out = clean_me(&img, MeMode::Disable);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("Protected platform")),
+            "warnings: {:?}",
+            out.warnings
+        );
     }
 
     #[test]

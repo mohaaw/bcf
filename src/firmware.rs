@@ -95,6 +95,9 @@ impl Checksums {
     }
 }
 
+/// Parser facts for one FFS file. Some fields (type/state/checksum) are
+/// recorded for completeness and future volume-detail views.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct FfsFile {
     pub offset: usize,
@@ -117,6 +120,8 @@ pub struct FirmwareVolume {
     pub header_size: usize,
     pub checksum_ok: bool,
     pub files: Vec<FfsFile>,
+    /// Nesting depth found by the scanner (recorded for completeness).
+    #[allow(dead_code)]
     pub depth: u8,
     /// True when the volume was found inside a compressed section.
     pub compressed: bool,
@@ -148,6 +153,10 @@ pub struct FirmwareImage {
     pub bios_vendor: Option<String>,
     /// Management Engine / TXE firmware version, when an Intel ME region exists.
     pub me_version: Option<String>,
+    /// One-line CSME manifest summary (`$MN2`), when one was decoded.
+    pub cse_manifest: Option<String>,
+    /// Protection labels found in the image (Sure Start, Boot Guard, …).
+    pub protections: Vec<String>,
     /// Intel microcode updates found in the image.
     pub microcodes: Vec<Microcode>,
     pub descriptor: Option<Descriptor>,
@@ -158,7 +167,10 @@ pub struct FirmwareImage {
     pub notes: Vec<String>,
     pub checksums: Checksums,
     pub capsule: Option<(usize, usize)>,
+    /// First scanned range (recorded for report/debug completeness).
+    #[allow(dead_code)]
     pub analyzed_start: usize,
+    #[allow(dead_code)]
     pub analyzed_end: usize,
 }
 
@@ -325,21 +337,94 @@ pub fn analyze(path: &Path, data: Vec<u8>) -> FirmwareImage {
         Platform::Unknown
     };
 
-    let me_version = descriptor
+    // CSME manifest first: structured version/date/SKU/platform from the
+    // `$MN2` header beats every text heuristic.
+    let cse = descriptor
         .as_ref()
         .and_then(|d| d.regions.iter().find(|r| r.index == 2))
         .and_then(|r| {
             let start = r.start.min(data.len());
             let end = r.end.min(data.len());
-            find_me_version(&data[start..end])
-        });
+            crate::cse::parse(&data[start..end], start)
+        })
+        .or_else(|| crate::cse::parse_file(&data));
+    let cse_manifest = cse.as_ref().map(|m| m.summary());
+    let me_version = cse.as_ref().map(|m| m.display_version()).or_else(|| {
+        descriptor
+            .as_ref()
+            .and_then(|d| d.regions.iter().find(|r| r.index == 2))
+            .and_then(|r| {
+                let start = r.start.min(data.len());
+                let end = r.end.min(data.len());
+                find_me_version(&data[start..end])
+            })
+    });
     let microcodes = scan_microcodes(&data);
 
     if let Some(b) = &bios_vendor {
         notes.push(format!("Firmware code looks like {b}."));
     }
+    if let Some(d) = &descriptor {
+        if let Some(cb) = d.component_bytes {
+            notes.push(format!(
+                "Flash descriptor component total: {}.",
+                format_size(cb as usize)
+            ));
+        }
+    }
     if let Some(v) = &me_version {
         notes.push(format!("Management Engine / TXE firmware version: {v}."));
+    }
+    if let Some(s) = &cse_manifest {
+        notes.push(format!("CSME manifest decoded: {s}."));
+    }
+
+    // Protection detection: string markers first, then the FIT table.
+    let mut protections = scan_protections(&data, &strings);
+    let descriptor_regions: Vec<Region> = descriptor
+        .as_ref()
+        .map(|d| d.regions.clone())
+        .unwrap_or_default();
+    if let Some(fit) = crate::fit::parse(&data, &descriptor_regions) {
+        for label in crate::fit::entry_protections(&fit.entries) {
+            if !protections.contains(&label) {
+                protections.push(label);
+            }
+        }
+        let types: Vec<String> = fit
+            .entries
+            .iter()
+            .filter(|e| e.index > 0)
+            .map(|e| format!("0x{:02X} {}", e.etype, e.name))
+            .collect();
+        notes.push(format!(
+            "FIT table at 0x{:08X} with {} entries{} — what the hardware checks at reset: {}.",
+            fit.offset,
+            fit.entries.len(),
+            if types.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", types.join(", "))
+            },
+            if protections.is_empty() {
+                "no Boot Guard manifests".to_string()
+            } else {
+                protections.join(", ")
+            }
+        ));
+        for n in &fit.descriptor_notes {
+            notes.push(n.clone());
+        }
+    }
+    if crate::pfat::contains_pfat(&data) && !protections.iter().any(|p| p.contains("PFAT")) {
+        protections.push("AMI BIOS Guard (PFAT)".to_string());
+    }
+    if !protections.is_empty() {
+        let shown: Vec<&str> = protections.iter().take(4).map(|s| s.as_str()).collect();
+        warnings.push(format!(
+            "Protected platform: this image appears to come from a protected platform ({}): edits may be rejected or automatically reverted. Keep your verified backup.",
+            shown.join(" / ")
+        ));
     }
     if !microcodes.is_empty() {
         let latest = microcodes
@@ -410,6 +495,8 @@ pub fn analyze(path: &Path, data: Vec<u8>) -> FirmwareImage {
         version,
         bios_vendor,
         me_version,
+        cse_manifest,
+        protections,
         microcodes,
         descriptor,
         regions: Vec::new(),
@@ -1199,10 +1286,9 @@ fn consider_name(best: &mut Option<String>, run: &str) {
         && t.chars().any(|c| c.is_ascii_alphabetic())
         && !t.starts_with("http")
         && !t.to_ascii_lowercase().contains("copyright")
+        && best.as_ref().is_none_or(|b| t.len() < b.len())
     {
-        if best.as_ref().map(|b| t.len() < b.len()).unwrap_or(true) {
-            *best = Some(t.to_string());
-        }
+        *best = Some(t.to_string());
     }
 }
 
@@ -1473,6 +1559,66 @@ fn detect_amd(data: &[u8]) -> Option<String> {
     None
 }
 
+fn contains_icase(data: &[u8], needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() || data.len() < n.len() {
+        return false;
+    }
+    data.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn contains_utf16_icase(data: &[u8], needle: &str) -> bool {
+    let n: Vec<u8> = needle.bytes().flat_map(|b| [b, 0]).collect();
+    if data.len() < n.len() {
+        return false;
+    }
+    // Case-insensitive on the ASCII letters: compare lower-cased copies
+    // of just the letter positions by checking both needle cases simply
+    // through windows + eq_ignore_ascii_case on the interleaved bytes.
+    data.windows(n.len()).any(|w| w.eq_ignore_ascii_case(&n))
+}
+
+/// Protection markers: HP Sure Start / Endpoint Security Controller,
+/// Absolute Computrace, Intel Boot Guard (incl. KM/BPM structure tags)
+/// and AMI BIOS Guard (PFAT). Detection + explanation only — nothing
+/// here attempts to bypass any of these protections.
+fn scan_protections(data: &[u8], strings: &[FoundString]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |label: &str| {
+        if !out.iter().any(|p| p == label) {
+            out.push(label.to_string());
+        }
+    };
+    let has = |needle: &str| contains_icase(data, needle) || contains_utf16_icase(data, needle);
+    if has("Sure Start") {
+        push("HP Sure Start");
+    }
+    if has("Endpoint Security Controller") {
+        push("HP Endpoint Security Controller");
+    }
+    // HP BID (BIOS ID) markers in strings: `BID#…`, `BID.bin`.
+    let bid_hit = strings.iter().any(|s| {
+        let up = s.text.to_uppercase();
+        up.contains("BID#") || up.contains("BID.BIN") || up.starts_with("BID")
+    }) || has("BID#")
+        || has("BID.bin");
+    if bid_hit {
+        push("HP BID (BIOS ID)");
+    }
+    if has("Computrace") {
+        push("Absolute Computrace agent");
+    } else if has("Absolute") {
+        push("Absolute agent software");
+    }
+    if has("Boot Guard") || has("__KEYM__") || has("__ACBP__") {
+        push("Intel Boot Guard");
+    }
+    if has("BIOS Guard") || contains_icase(data, "_AMIPFAT.AMI_BIOS_GUARD") {
+        push("AMI BIOS Guard (PFAT)");
+    }
+    out
+}
+
 /// Management Engine / TXE version, read next to the `$MAN` / `$MN2` header.
 fn find_me_version(region: &[u8]) -> Option<String> {
     for magic in [&b"$MAN"[..], &b"$MN2"[..]] {
@@ -1532,8 +1678,7 @@ fn scan_microcodes(data: &[u8]) -> Vec<Microcode> {
             if loader == 1
                 && revision > 0
                 && signature != 0
-                && size >= 1024
-                && size <= 0x10000
+                && (1024..=0x10000).contains(&size)
                 && size % 1024 == 0
                 && i + 48 + size <= data.len()
             {
@@ -1731,6 +1876,9 @@ pub fn extract_region<'a>(data: &'a [u8], region: &Region) -> &'a [u8] {
     }
 }
 
+/// Merge replacement bytes into a region (pad/clip to region size).
+/// Library API used by `edit::import_region`.
+#[allow(dead_code)]
 pub fn merge_region(data: &mut [u8], region: &Region, bytes: &[u8]) -> Result<(), String> {
     let end = region.end.min(data.len());
     let expected = end - region.start;
@@ -1782,6 +1930,8 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
+/// Short printable preview of a byte block (library helper).
+#[allow(dead_code)]
 pub fn format_bytes_preview(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -2013,5 +2163,67 @@ mod tests {
         data[0x200..0x204].copy_from_slice(b"$PSP");
         let img = analyze(Path::new("amd.bin"), data);
         assert_eq!(img.platform, Platform::Amd);
+    }
+
+    #[test]
+    fn protection_markers_are_detected() {
+        for (marker, label) in [
+            ("HP Sure Start Gen7".as_bytes(), "Sure Start"),
+            (b"Endpoint Security Controller", "Endpoint Security"),
+            (b"Absolute Computrace", "Computrace"),
+            (b"Intel Boot Guard", "Boot Guard"),
+            (b"BID#86A1", "BID"),
+        ] {
+            let mut data = vec![0u8; 0x4000];
+            data[0x1000..0x1000 + marker.len()].copy_from_slice(marker);
+            let img = analyze(Path::new("p.bin"), data);
+            assert!(
+                img.protections.iter().any(|p| p.contains(label)),
+                "marker {label} not detected: {:?}",
+                img.protections
+            );
+            assert!(
+                img.warnings
+                    .iter()
+                    .any(|w| w.contains("Protected platform")),
+                "protected-platform warning missing for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn csme_manifest_becomes_the_me_version() {
+        // Descriptor image: ME region pages 1..3 (0x1000..0x4000), with a
+        // synthetic $MN2 manifest + long version token inside it.
+        let mut d = vec![0u8; 0x4000];
+        d[0x10..0x14].copy_from_slice(&0x0FF0_A55Au32.to_le_bytes());
+        let flmap0: u32 = 0x40 | (1 << 16);
+        d[0x30..0x34].copy_from_slice(&flmap0.to_le_bytes());
+        let reg = |d: &mut Vec<u8>, idx: usize, base: u32, limit: u32| {
+            let at = 0x400 + idx * 4;
+            d[at..at + 4].copy_from_slice(&(base | (limit << 16)).to_le_bytes());
+        };
+        reg(&mut d, 0, 0, 0);
+        reg(&mut d, 2, 1, 3);
+        let hdr = 0x1100usize;
+        d[hdr + 0x08..hdr + 0x0C].copy_from_slice(&0x21000u32.to_le_bytes());
+        d[hdr + 0x10..hdr + 0x14].copy_from_slice(&0x8086u32.to_le_bytes());
+        d[hdr + 0x1C..hdr + 0x20].copy_from_slice(b"$MN2");
+        d[hdr + 0x24..hdr + 0x26].copy_from_slice(&16u16.to_le_bytes());
+        d[hdr + 0x26..hdr + 0x28].copy_from_slice(&1u16.to_le_bytes());
+        d[hdr + 0x28..hdr + 0x2A].copy_from_slice(&30u16.to_le_bytes());
+        d[hdr + 0x2A..hdr + 0x2C].copy_from_slice(&2264u16.to_le_bytes());
+        let tok = b"16.1.30.2264_COR_LP_A_PRD_EXTR-N";
+        d[0x2000..0x2000 + tok.len()].copy_from_slice(tok);
+        let img = analyze(Path::new("me.bin"), d);
+        assert_eq!(
+            img.me_version.as_deref(),
+            Some("16.1.30.2264_COR_LP_A_PRD_EXTR-N")
+        );
+        assert!(img
+            .cse_manifest
+            .as_deref()
+            .unwrap_or("")
+            .contains("CSME 16.1"));
     }
 }

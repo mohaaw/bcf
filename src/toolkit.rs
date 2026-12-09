@@ -219,6 +219,519 @@ fn guid_text(g: &[u8]) -> String {
     )
 }
 
+/// BIOS blob signature used by Dell HDR capsules / recovery images.
+const DELL_BIOS_SIG: [u8; 4] = [0x02, 0x02, 0x70, 0x02];
+/// ME blob signature used by Dell HDR capsules.
+const DELL_ME_SIG: [u8; 4] = [0x20, 0x20, 0x80, 0x0F];
+/// 7-Zip archive signature (HP SoftPaq self-extracting executables).
+const SEVENZ_SIG: [u8; 6] = [b'7', b'z', 0xBC, 0xAF, 0x27, 0x1C];
+
+/// Absolute descriptor images found anywhere in `data`:
+/// (image start, regions with absolute offsets).
+fn descriptor_images(data: &[u8]) -> Vec<(usize, Vec<firmware::Region>)> {
+    let mut out = Vec::new();
+    for sig in find_all(data, &DESC_SIG) {
+        if sig < 0x10 {
+            continue;
+        }
+        let start = sig - 0x10;
+        if start % 4 != 0 {
+            continue;
+        }
+        let regions = firmware::region_map(&data[start..]);
+        if regions.is_empty() {
+            continue;
+        }
+        let abs: Vec<firmware::Region> = regions
+            .into_iter()
+            .map(|r| firmware::Region {
+                index: r.index,
+                name: r.name,
+                start: start + r.start,
+                end: start + r.end,
+            })
+            .collect();
+        out.push((start, abs));
+    }
+    out
+}
+
+/// End offset bounding a blob at `start`: the end of the descriptor
+/// region containing it when known.
+fn descriptor_bound_end(data: &[u8], start: usize) -> Option<usize> {
+    for (_img_start, regions) in descriptor_images(data) {
+        for r in &regions {
+            if start >= r.start && start < r.end {
+                return Some(r.end);
+            }
+        }
+    }
+    None
+}
+
+/// Descriptor BIOS-region size to bound PFAT extraction with, when the
+/// data carries a descriptor image at all.
+fn bios_bound_for(data: &[u8]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (_s, regions) in descriptor_images(data) {
+        if let Some(r) = regions.iter().find(|r| r.index == 1) {
+            let sz = r.size();
+            if best.is_none_or(|b| sz > b) {
+                best = Some(sz);
+            }
+        }
+    }
+    best
+}
+
+fn dell_blob(data: &[u8], start: usize, kind: &str, label: &str) -> Option<Blob> {
+    let mut bounds: Vec<usize> = vec![data.len()];
+    if let Some(end) = descriptor_bound_end(data, start) {
+        bounds.push(end);
+    }
+    for sig in [&DELL_BIOS_SIG[..], &DELL_ME_SIG[..]] {
+        for at in find_all(data, sig) {
+            if at > start {
+                bounds.push(at);
+            }
+        }
+    }
+    let end = bounds.into_iter().filter(|b| *b > start).min()?;
+    let len = end - start;
+    if len < 0x1000 {
+        return None;
+    }
+    Some(Blob {
+        offset: start,
+        len,
+        kind: kind.to_string(),
+        detail: format!(
+            "{label} — starts with the Dell HDR signature, sized to {}",
+            if descriptor_bound_end(data, start).is_some() {
+                "the containing descriptor region"
+            } else {
+                "the next Dell blob"
+            }
+        ),
+    })
+}
+
+/// HP BIOS family/version from an `XXX_MMmm.bin`-style file name found in
+/// the data, e.g. `87A1_0115.bin` -> ("87A1", "0115").
+pub fn hp_bios_info(data: &[u8]) -> Option<(String, String)> {
+    for at in find_all(data, b".bin") {
+        // Walk back over the file-name characters.
+        let mut start = at;
+        while start > 0 {
+            let b = data[start - 1];
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                start -= 1;
+            } else {
+                break;
+            }
+        }
+        if at - start < 5 || at - start > 32 {
+            continue;
+        }
+        let tok = std::str::from_utf8(&data[start..at]).ok()?;
+        let Some((fam, ver)) = tok.split_once('_') else {
+            continue;
+        };
+        if fam.len() >= 2
+            && fam.len() <= 8
+            && ver.len() >= 2
+            && fam
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && ver.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return Some((fam.to_string(), ver.to_string()));
+        }
+    }
+    None
+}
+
+fn ami_ucp_blob(data: &[u8], at: usize) -> Option<Blob> {
+    let mut bounds: Vec<usize> = vec![data.len()];
+    if let Some(end) = descriptor_bound_end(data, at) {
+        bounds.push(end);
+    }
+    for other in find_all(data, b"@AMI") {
+        if other > at {
+            bounds.push(other);
+        }
+    }
+    let end = *bounds.iter().filter(|b| **b > at + 0x100).min()?;
+    let len = end - at;
+    if len < 0x1000 {
+        return None;
+    }
+    // Only offer it when real firmware follows inside the bound.
+    let slice = &data[at..end];
+    let has_fw = slice.windows(4).any(|w| w == DESC_SIG)
+        || slice.windows(4).any(|w| w == b"_FVH")
+        || !find_all(slice, crate::pfat::PFAT_SIGNATURE).is_empty();
+    if !has_fw {
+        return None;
+    }
+    let mut detail = "AMI UCP payload (@AMI) in an update executable.".to_string();
+    // The XXX_MMmm.bin name may sit in the payload header just before
+    // the @AMI tag, so search a window around the payload.
+    let win_start = at.saturating_sub(0x4000);
+    if let Some((fam, ver)) = hp_bios_info(&data[win_start..end]) {
+        detail.push_str(&format!(
+            " HP BIOS family {fam}, version {ver} (from an XXX_MMmm-style name)."
+        ));
+    }
+    Some(Blob {
+        offset: at,
+        len,
+        kind: "AMI UCP payload (@AMI)".to_string(),
+        detail,
+    })
+}
+
+fn guid_be_hex(g: &[u8]) -> String {
+    let mut s = String::new();
+    for chunk in g.chunks_exact(4) {
+        for b in chunk.iter().rev() {
+            s.push_str(&format!("{b:02X}"));
+        }
+    }
+    s
+}
+
+fn pfs_entry_version(types: &[u8], fields: &[u16]) -> String {
+    let mut v = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        let sep = if i + 1 < fields.len() { "." } else { "" };
+        match types.get(i).copied() {
+            Some(b'A') => v.push_str(&format!("{f:X}{sep}")),
+            Some(b'N') => v.push_str(&format!("{f}{sep}")),
+            Some(0) | Some(b' ') | None => {}
+            Some(_) => v.push_str(&format!("{f:X}{sep}")),
+        }
+    }
+    v.trim_matches('.').to_string()
+}
+
+/// Dell PFS (`PFS.HDR.`) containers: header is tag / version / payload
+/// size (0x10 bytes); each entry is a revision-1 (0x48 B) or revision-2
+/// (0x58 B) header — GUID, header version, version fields, then
+/// DataSize / DataSigSize / DataMetSize / DataMetSigSize at +0x28 —
+/// followed by data, signature and metadata blocks.
+fn dell_pfs_blobs(data: &[u8]) -> Vec<Blob> {
+    let mut out = Vec::new();
+    for at in find_all(data, b"PFS.HDR.") {
+        if at + 0x10 > data.len() {
+            continue;
+        }
+        let version = rd_u32(data, at + 8).unwrap_or(0);
+        let payload = rd_u32(data, at + 0x0C).unwrap_or(0) as usize;
+        if payload == 0 || at + 0x10 + payload > data.len() {
+            continue;
+        }
+        let total = 0x10 + payload;
+        out.push(Blob {
+            offset: at,
+            len: total,
+            kind: "Dell PFS container".to_string(),
+            detail: format!(
+                "PFS header version {version}, payload {}",
+                firmware::format_size(payload)
+            ),
+        });
+        let payload_end = at + total;
+        let mut pos = at + 0x10;
+        while pos + 0x58 <= payload_end {
+            let entry_ver = rd_u32(data, pos + 0x10).unwrap_or(0);
+            let entry_size = match entry_ver {
+                1 => 0x48usize,
+                2 => 0x58usize,
+                _ => break,
+            };
+            if pos + entry_size > payload_end {
+                break;
+            }
+            let data_size = rd_u32(data, pos + 0x28).unwrap_or(0) as usize;
+            let sig_size = rd_u32(data, pos + 0x2C).unwrap_or(0) as usize;
+            let met_size = rd_u32(data, pos + 0x30).unwrap_or(0) as usize;
+            let msig_size = rd_u32(data, pos + 0x34).unwrap_or(0) as usize;
+            let data_at = pos + entry_size;
+            if data_size == 0 || data_at + data_size > payload_end {
+                break;
+            }
+            let guid_hex = guid_be_hex(&data[pos..pos + 16]);
+            let mut vtypes = [0u8; 4];
+            let mut vfields = [0u16; 4];
+            for i in 0..4 {
+                vtypes[i] = data.get(pos + 0x14 + i).copied().unwrap_or(0);
+                vfields[i] = rd_u16(data, pos + 0x18 + i * 2).unwrap_or(0);
+            }
+            let ver = pfs_entry_version(&vtypes, &vfields);
+            let role = match guid_hex.as_str() {
+                "E0717CE3A9BB25824B9F0DC8FD041960" | "B033CB16EC9B45A14055F80E4D583FD3" => {
+                    " (PFS name-info entry — not firmware)"
+                }
+                "D086AFEE3ADBAEA94D5CED583C880BB7" => " (PFS signature-info entry — not firmware)",
+                "900FAE60437F3AB14055F456AC9FDA84" => " (zlib-compressed sub-PFS volume)",
+                _ => "",
+            };
+            let is_zlib = data.get(data_at).is_some_and(|b| *b == 0x78);
+            out.push(Blob {
+                offset: data_at,
+                len: data_size,
+                kind: "Dell PFS entry".to_string(),
+                detail: format!(
+                    "GUID {guid_hex}{} · version {} · {} · {}{}",
+                    if ver.is_empty() { "-" } else { &ver },
+                    firmware::format_size(data_size),
+                    role,
+                    if is_zlib {
+                        "Entry starts with zlib (compressed). "
+                    } else {
+                        ""
+                    },
+                    if crate::pfat::contains_pfat(&data[data_at..data_at + data_size]) {
+                        "Contains an AMI PFAT payload (listed above)."
+                    } else {
+                        ""
+                    }
+                ),
+            });
+            pos = data_at + data_size + sig_size + met_size + msig_size;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Microsoft cabinet (MS-CAB) parsing: stored and MSZIP folders decode
+// offline; LZX/Quantum folders are reported honestly instead of failing.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct CabinetFile {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+struct CabFileMeta {
+    name: String,
+    uncomp_size: usize,
+    folder_offset: usize,
+    folder: usize,
+}
+
+fn cabinet_summary(data: &[u8], at: usize) -> Option<(u16, usize, usize)> {
+    let cab = data.get(at..)?;
+    if cab.len() < 0x24 || &cab[0..4] != b"MSCF" {
+        return None;
+    }
+    let folders = u16::from_le_bytes(cab.get(0x1A..0x1C)?.try_into().ok()?) as usize;
+    let files = u16::from_le_bytes(cab.get(0x1C..0x1E)?.try_into().ok()?) as usize;
+    let flags = u16::from_le_bytes(cab.get(0x1E..0x20)?.try_into().ok()?);
+    let mut pos = 0x24usize;
+    if flags & 0x4 != 0 {
+        if cab.len() < pos + 4 {
+            return None;
+        }
+        let hdr_reserve = u16::from_le_bytes(cab[pos..pos + 2].try_into().ok()?) as usize;
+        pos += 4 + hdr_reserve;
+    }
+    let skip_strings = |pos: &mut usize, count: usize, cab: &[u8]| -> Option<()> {
+        for _ in 0..count {
+            while *pos < cab.len() && cab[*pos] != 0 {
+                *pos += 1;
+            }
+            *pos += 1;
+        }
+        Some(())
+    };
+    if flags & 0x1 != 0 {
+        skip_strings(&mut pos, 2, cab)?;
+    }
+    if flags & 0x2 != 0 {
+        skip_strings(&mut pos, 2, cab)?;
+    }
+    if folders == 0 || pos + 8 > cab.len() {
+        return None;
+    }
+    let comp = u16::from_le_bytes(cab.get(pos + 6..pos + 8)?.try_into().ok()?);
+    Some((comp, folders, files))
+}
+
+/// Unpack the first MS-CAB cabinet in `data` (stored or MSZIP folders).
+/// Folder streams are decoded block by block (`CK` MSZIP blocks carry raw
+/// DEFLATE streams); each listed file is sliced out of its folder stream.
+pub fn unpack_cabinet(data: &[u8]) -> Result<Vec<CabinetFile>, String> {
+    let at = find_all(data, b"MSCF")
+        .into_iter()
+        .next()
+        .ok_or_else(|| "No cabinet (MSCF) signature was found in this file.".to_string())?;
+    unpack_cabinet_at(data, at)
+}
+
+pub fn unpack_cabinet_at(data: &[u8], at: usize) -> Result<Vec<CabinetFile>, String> {
+    use std::io::Read;
+    let cab = data
+        .get(at..)
+        .filter(|c| c.len() >= 0x24)
+        .ok_or_else(|| "Cabinet header is truncated.".to_string())?;
+    if &cab[0..4] != b"MSCF" {
+        return Err("No cabinet (MSCF) signature at that offset.".to_string());
+    }
+    let coff_files = rd_u32(cab, 0x10).unwrap_or(0) as usize;
+    let folder_count = u16::from_le_bytes(cab[0x1A..0x1C].try_into().unwrap()) as usize;
+    let file_count = u16::from_le_bytes(cab[0x1C..0x1E].try_into().unwrap()) as usize;
+    let flags = u16::from_le_bytes(cab[0x1E..0x20].try_into().unwrap());
+    let mut pos = 0x24usize;
+    let mut folder_reserve = 0usize;
+    if flags & 0x4 != 0 {
+        if cab.len() < pos + 4 {
+            return Err("Cabinet reserve header is truncated.".to_string());
+        }
+        let hdr_reserve = u16::from_le_bytes(cab[pos..pos + 2].try_into().unwrap()) as usize;
+        folder_reserve = cab[pos + 2] as usize;
+        pos += 4 + hdr_reserve;
+    }
+    for _ in 0..((flags & 0x1 != 0) as usize + (flags & 0x2 != 0) as usize) * 2 {
+        while pos < cab.len() && cab[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    let entry_len = 8 + folder_reserve;
+    // Folder table normally sits just before the file table.
+    let mut folder_at = pos;
+    if folder_at + folder_count * entry_len > coff_files || coff_files > cab.len() {
+        folder_at = coff_files.saturating_sub(folder_count * entry_len);
+    }
+    if folder_count == 0 || folder_at + folder_count * entry_len > cab.len() {
+        return Err("Cabinet folder table is out of range.".to_string());
+    }
+    struct Folder {
+        start: usize,
+        blocks: usize,
+        comp: u16,
+    }
+    let mut folders: Vec<Folder> = Vec::new();
+    for i in 0..folder_count {
+        let e = folder_at + i * entry_len;
+        folders.push(Folder {
+            start: rd_u32(cab, e).unwrap_or(0) as usize,
+            blocks: u16::from_le_bytes(cab[e + 4..e + 6].try_into().unwrap()) as usize,
+            comp: u16::from_le_bytes(cab[e + 6..e + 8].try_into().unwrap()),
+        });
+    }
+    // File table at coff_files.
+    let mut metas: Vec<CabFileMeta> = Vec::new();
+    let mut fp = coff_files;
+    for _ in 0..file_count {
+        if fp + 16 > cab.len() {
+            return Err("Cabinet file table is truncated.".to_string());
+        }
+        let uncomp = rd_u32(cab, fp).unwrap_or(0) as usize;
+        let foff = rd_u32(cab, fp + 4).unwrap_or(0) as usize;
+        let folder = u16::from_le_bytes(cab[fp + 8..fp + 10].try_into().unwrap()) as usize;
+        let name_start = fp + 16;
+        let mut ne = name_start;
+        while ne < cab.len() && cab[ne] != 0 {
+            ne += 1;
+        }
+        let name = String::from_utf8_lossy(&cab[name_start..ne]).into_owned();
+        metas.push(CabFileMeta {
+            name,
+            uncomp_size: uncomp,
+            folder_offset: foff,
+            folder,
+        });
+        fp = ne + 1;
+    }
+    // Decode each folder stream.
+    let mut streams: Vec<Vec<u8>> = Vec::new();
+    for folder in &folders {
+        let method = folder.comp & 0xF;
+        if method == 3 {
+            return Err(
+                "LZX cabinet — needs a dedicated decoder. The files inside were not extracted."
+                    .to_string(),
+            );
+        }
+        if method == 2 {
+            return Err(
+                "Quantum cabinet — needs a dedicated decoder. The files inside were not extracted."
+                    .to_string(),
+            );
+        }
+        if method > 3 {
+            return Err(format!(
+                "Cabinet uses an unrecognised compression type ({method})."
+            ));
+        }
+        let mut stream: Vec<u8> = Vec::new();
+        let mut bp = folder.start;
+        for _ in 0..folder.blocks {
+            if bp + 8 > cab.len() {
+                return Err("Cabinet data block is truncated.".to_string());
+            }
+            let cb_data = u16::from_le_bytes(cab[bp + 4..bp + 6].try_into().unwrap()) as usize;
+            let cb_uncomp = u16::from_le_bytes(cab[bp + 6..bp + 8].try_into().unwrap()) as usize;
+            let block_at = bp + 8;
+            if block_at + cb_data > cab.len() {
+                return Err("Cabinet data block runs past the end of the file.".to_string());
+            }
+            if stream.len() + cb_uncomp > 512 * 1024 * 1024 {
+                return Err("Cabinet expands beyond 512 MiB; refusing to unpack it.".to_string());
+            }
+            let payload = &cab[block_at..block_at + cb_data];
+            if method == 1 {
+                if payload.len() < 2 || &payload[0..2] != b"CK" {
+                    return Err("MSZIP block does not start with the CK marker.".to_string());
+                }
+                let mut decoder = flate2::read::DeflateDecoder::new(&payload[2..]);
+                let mut out = Vec::with_capacity(cb_uncomp);
+                decoder
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("MSZIP block failed to decode ({e}). Blocks that reference the previous 32 KiB window across blocks are not supported."))?;
+                if out.len() != cb_uncomp {
+                    return Err(format!(
+                        "MSZIP block decoded to {} bytes, expected {}. Blocks that reference the previous 32 KiB window across blocks are not supported.",
+                        out.len(),
+                        cb_uncomp
+                    ));
+                }
+                stream.extend_from_slice(&out);
+            } else {
+                if cb_data != cb_uncomp {
+                    return Err("Stored cabinet block size mismatch.".to_string());
+                }
+                stream.extend_from_slice(payload);
+            }
+            bp = block_at + cb_data;
+        }
+        streams.push(stream);
+    }
+    let mut files = Vec::new();
+    for m in metas {
+        let Some(stream) = streams.get(m.folder) else {
+            continue;
+        };
+        let end = m.folder_offset.saturating_add(m.uncomp_size);
+        if end > stream.len() {
+            return Err(format!(
+                "Cabinet file {} runs past its folder stream.",
+                m.name
+            ));
+        }
+        files.push(CabinetFile {
+            name: m.name,
+            data: stream[m.folder_offset..end].to_vec(),
+        });
+    }
+    Ok(files)
+}
+
 /// Find every firmware image and package container inside a file the user
 /// opened. This is how a vendor `.exe` or update package is turned into a raw
 /// image without running it.
@@ -268,7 +781,7 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
             }
             let header = rd_u32(data, at + 0x10).unwrap_or(0) as usize;
             let image = rd_u32(data, at + 0x18).unwrap_or(0) as usize;
-            if header < 0x1C || header > 0x200 || image < 0x1000 || at + image > data.len() {
+            if !(0x1C..=0x200).contains(&header) || image < 0x1000 || at + image > data.len() {
                 continue;
             }
             let payload = &data[at + header..at + image];
@@ -292,17 +805,43 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
         }
     }
 
-    // Containers that are not raw images but useful to recognise.
-    if data.len() > 0x10 && &data[0..4] == b"MSCF" {
-        let len = rd_u32(data, 8).unwrap_or(0) as usize;
-        if len >= 0x24 && len <= data.len() {
-            out.push(Blob {
-                offset: 0,
-                len,
-                kind: "Windows cabinet (packed update)".to_string(),
-                detail: "Cabinet package — use the tool's notes to unpack it first.".to_string(),
-            });
+    // Microsoft cabinets (MS-CAB): HP ROM.CAB and fwupd/LVFS `.cab`
+    // downloads. Compression is read from the first folder header:
+    // 0 stored, 1 MSZIP (raw DEFLATE in `CK` blocks), 3 LZX.
+    for at in find_all(data, b"MSCF") {
+        let len = rd_u32(data, at + 8).unwrap_or(0) as usize;
+        if len < 0x24 || at + len > data.len() {
+            continue;
         }
+        let (comp, folders, files) = cabinet_summary(data, at).unwrap_or((1, 0, 0));
+        let (kind, detail) = match comp & 0xF {
+            0 => (
+                "Stored cabinet (uncompressed)".to_string(),
+                format!("{folders} folder(s), {files} file(s). Use the unpack button below to extract them."),
+            ),
+            1 => (
+                "MSZIP cabinet (ROM.CAB style)".to_string(),
+                format!("{folders} folder(s), {files} file(s), MSZIP compression. Use the unpack button below to extract them."),
+            ),
+            3 => (
+                "LZX cabinet".to_string(),
+                "LZX cabinet — needs a dedicated decoder. The files inside were not extracted.".to_string(),
+            ),
+            2 => (
+                "Quantum cabinet".to_string(),
+                "Quantum cabinet — needs a dedicated decoder. The files inside were not extracted.".to_string(),
+            ),
+            _ => (
+                "Windows cabinet (packed update)".to_string(),
+                "Cabinet package with an unrecognised compression type.".to_string(),
+            ),
+        };
+        out.push(Blob {
+            offset: at,
+            len,
+            kind,
+            detail,
+        });
     }
     if data.len() > 0x100 && &data[0..2] == b"MZ" {
         out.push(Blob {
@@ -327,6 +866,137 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
             kind: "RAR archive".to_string(),
             detail: "Unpack it, then open the .bin/.rom inside.".to_string(),
         });
+    }
+
+    // --- Vendor package chains (static only; nothing is ever executed) ---
+
+    // Dell HDR blobs: BIOS starts 02 02 70 02, ME starts 20 20 80 0F.
+    // Sizes are bounded by the containing descriptor region when the
+    // capsule carries one, else by the next Dell signature.
+    for sig in find_all(data, &DELL_BIOS_SIG) {
+        if let Some(b) = dell_blob(data, sig, "Dell HDR BIOS region", "BIOS_BIOS.bin candidate") {
+            out.push(b);
+        }
+    }
+    for sig in find_all(data, &DELL_ME_SIG) {
+        if let Some(b) = dell_blob(data, sig, "Dell HDR ME region", "ME candidate") {
+            out.push(b);
+        }
+    }
+
+    // AMI PFAT (BIOS Guard) containers and their components.
+    for img in crate::pfat::parse_all(data, bios_bound_for(data)) {
+        out.push(Blob {
+            offset: img.offset,
+            len: img.total_len,
+            kind: "AMI PFAT (BIOS Guard) container".to_string(),
+            detail: format!(
+                "{} component(s). Merged components do not necessarily form a flashable image — pick the BIOS component itself.",
+                img.components.len()
+            ),
+        });
+        for c in &img.components {
+            out.push(Blob {
+                offset: c.offset,
+                len: c.len,
+                kind: if c.nested {
+                    "AMI PFAT component (nested)".to_string()
+                } else {
+                    "AMI PFAT component".to_string()
+                },
+                detail: format!("{} · revision {}", c.name, c.revision)
+                    + if c.bounded {
+                        " · clipped to the descriptor BIOS-region size"
+                    } else {
+                        ""
+                    },
+            });
+        }
+        if let Some((off, len)) = img.trailing_oem {
+            out.push(Blob {
+                offset: off,
+                len,
+                kind: "AMI PFAT trailing OEM data".to_string(),
+                detail:
+                    "Data after the last PFAT component; usefulness depends on the vendor tool."
+                        .to_string(),
+            });
+        }
+    }
+
+    // Dell PFS containers and entries.
+    for b in dell_pfs_blobs(data) {
+        out.push(b);
+    }
+
+    // HP SoftPaq: a 7z self-extracting executable wrapping Winflash /
+    // BIOSUpdate payloads that carry AMI UCP (`@AMI`) modules.
+    let sevenz = find_all(data, &SEVENZ_SIG);
+    for at in &sevenz {
+        out.push(Blob {
+            offset: *at,
+            len: data.len() - *at,
+            kind: "HP SoftPaq (7z self-extracting archive)".to_string(),
+            detail: "SoftPaq detected statically; inner executables and @AMI payloads are listed below. Nothing was executed.".to_string(),
+        });
+    }
+    let outer_exe = data.len() > 2 && &data[0..2] == b"MZ";
+    let inno = find_all(data, b"Inno Setup");
+    // Nested update executables inside an outer installer (HP Winflash,
+    // Lenovo Insyde iFlash / InnoSetup payloads, Dell DUP helpers).
+    if outer_exe || !sevenz.is_empty() || !inno.is_empty() {
+        let mzs = find_all(data, b"MZ");
+        for (idx, at) in mzs.iter().enumerate() {
+            if *at == 0 {
+                continue;
+            }
+            let end = mzs.get(idx + 1).copied().unwrap_or(data.len());
+            let len = end.saturating_sub(*at);
+            if len < 0x400 {
+                continue;
+            }
+            let window_end = (*at + 0x8000).min(data.len());
+            let mut names: Vec<&str> = Vec::new();
+            for probe in ["Winflash", "BIOSUpdate", "HPQFlash", "Insyde", "iFlash"] {
+                if !find_all(&data[*at..window_end], probe.as_bytes()).is_empty() {
+                    names.push(probe);
+                }
+            }
+            out.push(Blob {
+                offset: *at,
+                len,
+                kind: "Nested update executable".to_string(),
+                detail: if names.is_empty() {
+                    "Inner .exe payload inside the outer installer; firmware blobs inside it are listed too.".to_string()
+                } else {
+                    format!("Inner payload mentions: {}. Scan or save it, then open it as a package.", names.join(", "))
+                },
+            });
+            if out.len() > 512 {
+                break;
+            }
+        }
+    }
+    // AMI UCP payloads (`@AMI` tagged modules in HP/Lenovo updaters).
+    for at in find_all(data, b"@AMI") {
+        if let Some(b) = ami_ucp_blob(data, at) {
+            out.push(b);
+        }
+    }
+    // Installer wrapper markers (Lenovo InnoSetup / Insyde iFlash).
+    for (needle, kind) in [
+        (&b"Inno Setup"[..], "Inno Setup installer wrapper"),
+        (&b"iFlash"[..], "Insyde iFlash wrapper"),
+        (&b"iFdPacker"[..], "Insyde iFdPacker wrapper"),
+    ] {
+        for at in find_all(data, needle).into_iter().take(2) {
+            out.push(Blob {
+                offset: at,
+                len: (data.len() - at).min(0x1000),
+                kind: kind.to_string(),
+                detail: "Wrapper detected statically. The nested executables and firmware blobs inside are listed above; nothing was executed.".to_string(),
+            });
+        }
     }
 
     // Drop exact duplicates and nested copies of a larger candidate, then sort.
@@ -375,6 +1045,12 @@ pub struct MeInfo {
     pub version: Option<String>,
     pub sku: Option<String>,
     pub entries: Vec<FptEntry>,
+    /// CSME manifest (`$MN2`) facts, when a manifest was decoded.
+    pub cse_date: Option<String>,
+    pub cse_platform: Option<String>,
+    pub cse_generation: Option<String>,
+    pub cse_svn: Option<u32>,
+    pub manifest_offset: Option<usize>,
 }
 
 fn version_after(slice: &[u8], marker: &[u8]) -> Option<String> {
@@ -441,7 +1117,7 @@ fn sku_hint(slice: &[u8]) -> Option<String> {
         (&b"1.5MB"[..], "1.5 MB"),
         (&b"5MB"[..], "5 MB"),
     ] {
-        if find_all(slice, needle).len() > 0 {
+        if !find_all(slice, needle).is_empty() {
             return Some(label.to_string());
         }
     }
@@ -498,11 +1174,22 @@ pub fn analyze_me(img: &FirmwareImage) -> Option<MeInfo> {
         }
     }
 
-    let version = version_after(slice, b"ME Version")
+    // The CSME `$MN2` manifest is the primary version source when present:
+    // it carries the exact major/minor/hotfix/build, build date and SVN,
+    // and the long region token adds SKU + platform. Text heuristics are
+    // only the fallback for ME regions without a manifest.
+    let manifest = crate::cse::parse(slice, start);
+    let version = manifest
+        .as_ref()
+        .map(|m| m.display_version())
+        .or_else(|| version_after(slice, b"ME Version"))
         .or_else(|| version_after(slice, b"TXE Version"))
         .or_else(|| version_after(slice, b"Version"))
         .or_else(|| best_version(slice));
-    let sku = sku_hint(slice);
+    let sku = manifest
+        .as_ref()
+        .and_then(|m| m.sku.clone())
+        .or_else(|| sku_hint(slice));
 
     Some(MeInfo {
         start,
@@ -513,6 +1200,11 @@ pub fn analyze_me(img: &FirmwareImage) -> Option<MeInfo> {
         version,
         sku,
         entries,
+        cse_date: manifest.as_ref().and_then(|m| m.date.clone()),
+        cse_platform: manifest.as_ref().and_then(|m| m.platform.clone()),
+        cse_generation: manifest.as_ref().map(|m| m.generation()),
+        cse_svn: manifest.as_ref().map(|m| m.svn),
+        manifest_offset: manifest.as_ref().map(|m| m.offset),
     })
 }
 
@@ -631,7 +1323,7 @@ pub fn split_ec(img: &FirmwareImage) -> Vec<EcSplit> {
     for sig in find_all(&img.data, &DESC_SIG) {
         if sig >= 0x10 {
             let start = sig - 0x10;
-            if start > 0 && start < len && firmware::region_map(&img.data[start..]).len() > 0 {
+            if start > 0 && start < len && !firmware::region_map(&img.data[start..]).is_empty() {
                 boundaries.push((
                     start,
                     "Intel descriptor found later in the file".to_string(),
@@ -655,7 +1347,7 @@ pub fn split_ec(img: &FirmwareImage) -> Vec<EcSplit> {
         if at > 0 && at < len && at >= 0x10000 {
             let suffix = &img.data[at..];
             let looks_like_bios =
-                firmware::region_map(suffix).len() > 0 || suffix.windows(4).any(|w| w == b"_FVH");
+                !firmware::region_map(suffix).is_empty() || suffix.windows(4).any(|w| w == b"_FVH");
             if looks_like_bios {
                 boundaries.push((at, format!("BIOS starts at the {mb} MB boundary")));
             }
@@ -685,12 +1377,88 @@ pub fn split_ec(img: &FirmwareImage) -> Vec<EcSplit> {
     out
 }
 
+/// An embedded-controller firmware candidate found inside the BIOS area.
+#[derive(Clone, Debug)]
+pub struct EcCandidate {
+    pub offset: usize,
+    pub signature: String,
+    /// Length to extract: the descriptor EC region size when one is
+    /// mapped, otherwise up to the next mapped boundary (capped).
+    pub len: usize,
+    pub padded_to_region: bool,
+}
+
+/// EC extraction v2: KB9542 and ITE IT82xx/IT85xx signatures located
+/// inside the BIOS region. When a descriptor EC region (index 7) exists,
+/// candidates are sized — and 0xFF-padded on extraction — to that region.
+pub fn ec_candidates_v2(img: &FirmwareImage) -> Vec<EcCandidate> {
+    let ec_region = img.regions.iter().find(|r| r.index == 7);
+    let bios = bios_ranges(img);
+    let mut out: Vec<EcCandidate> = Vec::new();
+    for (start, end) in &bios {
+        let slice = &img.data[*start..(*end).min(img.data.len())];
+        for sig in [
+            "KB9542", "IT8227", "IT8587", "IT8586", "KB9022", "IT82", "IT85",
+        ] {
+            for rel in find_all(slice, sig.as_bytes()).into_iter().take(4) {
+                let at = start + rel;
+                if out.iter().any(|c: &EcCandidate| c.offset == at) {
+                    continue;
+                }
+                let (len, padded) = match ec_region {
+                    Some(r) if r.start <= at => (r.size(), true),
+                    _ => {
+                        let mut bound = img.data.len();
+                        for r in &img.regions {
+                            if r.start > at {
+                                bound = bound.min(r.start);
+                            }
+                        }
+                        for v in &img.volumes {
+                            if v.offset > at {
+                                bound = bound.min(v.offset);
+                            }
+                        }
+                        ((bound - at).min(0x100000), false)
+                    }
+                };
+                if len >= 0x1000 {
+                    out.push(EcCandidate {
+                        offset: at,
+                        signature: sig.to_string(),
+                        len,
+                        padded_to_region: padded,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by_key(|c| c.offset);
+    out.truncate(16);
+    out
+}
+
+/// Extract an EC candidate, 0xFF-padding short reads to the EC region size.
+pub fn ec_candidate_bytes(img: &FirmwareImage, cand: &EcCandidate) -> Vec<u8> {
+    let end = (cand.offset + cand.len).min(img.data.len());
+    let mut v = if cand.offset < end {
+        img.data[cand.offset..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    v.resize(cand.len, 0xFF);
+    v
+}
+
 /// Signatures that commonly mark embedded-controller firmware, for a hint list.
 pub fn ec_hints(img: &FirmwareImage) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (needle, label) in [
         (&b"ITE EC"[..], "ITE embedded controller"),
         (&b"IT8"[..], "ITE IT8xxx hint"),
+        (&b"KB9542"[..], "ENE KB9542 embedded controller"),
+        (&b"IT82"[..], "ITE IT82xx embedded controller"),
+        (&b"IT85"[..], "ITE IT85xx embedded controller"),
         (&b"ENE "[..], "ENE embedded controller"),
         (&b"KB90"[..], "ENE KB90xx hint"),
         (&b"NUVOTON"[..], "Nuvoton embedded controller"),
@@ -763,7 +1531,7 @@ pub fn find_nvar(img: &FirmwareImage) -> Vec<NvarEntry> {
             if attrs & 0x1 == 0 {
                 continue;
             }
-            if name_size < 2 || name_size > 0x400 || name_size % 2 != 0 || data_size > 0x400000 {
+            if !(2..=0x400).contains(&name_size) || name_size % 2 != 0 || data_size > 0x400000 {
                 continue;
             }
             let total = 0x20 + name_size + data_size;
@@ -889,7 +1657,7 @@ pub fn find_msdm(img: &FirmwareImage) -> Option<Msdm> {
         return None;
     }
     let length = rd_u32(&img.data, at + 4)? as usize;
-    if length < 0x24 || length > 0x1000 || at + length > img.data.len() {
+    if !(0x24..=0x1000).contains(&length) || at + length > img.data.len() {
         return None;
     }
     let sum: u32 = img.data[at..at + length].iter().map(|b| *b as u32).sum();
@@ -1180,5 +1948,175 @@ mod tests {
     #[test]
     fn hex_groups_are_readable() {
         assert_eq!(hex_groups(&[1, 2, 3, 4, 5]), "01020304 05");
+    }
+
+    fn descriptor_image(size: usize, bios: (u32, u32), me: (u32, u32)) -> Vec<u8> {
+        // Descriptor at 0, region table at 0x400 (FRBA byte 0x40 << 4).
+        let mut d = vec![0u8; size];
+        d[0x10..0x14].copy_from_slice(&DESC_SIG);
+        let flmap0: u32 = 0x40 | (1 << 16);
+        d[0x30..0x34].copy_from_slice(&flmap0.to_le_bytes());
+        let reg = |d: &mut Vec<u8>, idx: usize, base: u32, limit: u32| {
+            let at = 0x400 + idx * 4;
+            d[at..at + 4].copy_from_slice(&(base | (limit << 16)).to_le_bytes());
+        };
+        reg(&mut d, 0, 0, 0);
+        reg(&mut d, 1, bios.0, bios.1);
+        reg(&mut d, 2, me.0, me.1);
+        d
+    }
+
+    #[test]
+    fn dell_hdr_blobs_are_bounded_by_descriptor_regions() {
+        // BIOS region pages 1..3 (0x1000..0x4000), ME pages 4..5 (0x4000..0x6000).
+        let mut d = descriptor_image(0x6000, (1, 3), (4, 5));
+        d[0x1000..0x1004].copy_from_slice(&DELL_BIOS_SIG);
+        d[0x4000..0x4004].copy_from_slice(&DELL_ME_SIG);
+        let blobs = find_blobs(&d);
+        let bios = blobs
+            .iter()
+            .find(|b| b.kind.contains("Dell HDR BIOS"))
+            .expect("bios blob");
+        assert_eq!(bios.offset, 0x1000);
+        assert_eq!(bios.len, 0x3000);
+        let me = blobs
+            .iter()
+            .find(|b| b.kind.contains("Dell HDR ME"))
+            .expect("me blob");
+        assert_eq!(me.offset, 0x4000);
+        assert_eq!(me.len, 0x2000);
+    }
+
+    #[test]
+    fn hp_softpaq_chain_finds_nested_ami_payload() {
+        let mut d = vec![0u8; 0x8000];
+        d[0..2].copy_from_slice(b"MZ");
+        d[0x100..0x106].copy_from_slice(&SEVENZ_SIG);
+        let inner = 0x1000usize;
+        d[inner..inner + 2].copy_from_slice(b"MZ");
+        let ami = 0x1800usize;
+        d[ami..ami + 4].copy_from_slice(b"@AMI");
+        let name = b"Winflash BIOSUpdate 87A1_0115.bin";
+        d[inner + 0x100..inner + 0x100 + name.len()].copy_from_slice(name);
+        // A fake descriptor signature inside the @AMI bound validates it.
+        d[ami + 0x200..ami + 0x204].copy_from_slice(&DESC_SIG);
+        let blobs = find_blobs(&d);
+        assert!(
+            blobs.iter().any(|b| b.kind.contains("SoftPaq")),
+            "softpaq blob missing: {:?}",
+            blobs.iter().map(|b| &b.kind).collect::<Vec<_>>()
+        );
+        let ucp = blobs
+            .iter()
+            .find(|b| b.kind.contains("@AMI"))
+            .expect("ucp blob");
+        assert!(ucp.detail.contains("87A1"), "detail: {}", ucp.detail);
+        assert!(ucp.detail.contains("0115"), "detail: {}", ucp.detail);
+        assert_eq!(
+            hp_bios_info(&d),
+            Some(("87A1".to_string(), "0115".to_string()))
+        );
+    }
+
+    fn build_cabinet(folder_type: u16, file_name: &str, file_data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        // One folder, one file, one data block.
+        let mut block_payload: Vec<u8> = Vec::new();
+        if folder_type == 1 {
+            let mut enc =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            enc.write_all(file_data).unwrap();
+            block_payload.extend_from_slice(b"CK");
+            block_payload.extend_from_slice(&enc.finish().unwrap());
+        } else {
+            block_payload.extend_from_slice(file_data);
+        }
+        let coff_files = 0x24u32 + 8; // header + one folder entry
+        let mut d = Vec::new();
+        d.extend_from_slice(b"MSCF");
+        d.extend_from_slice(&[0u8; 4]); // reserved
+        let total = coff_files + 16 + file_name.len() as u32 + 1 + 8 + block_payload.len() as u32;
+        d.extend_from_slice(&total.to_le_bytes()); // cbCabinet
+        d.extend_from_slice(&[0u8; 4]);
+        d.extend_from_slice(&coff_files.to_le_bytes());
+        d.extend_from_slice(&[0u8; 4]);
+        d.push(3); // minor
+        d.push(1); // major
+        d.extend_from_slice(&1u16.to_le_bytes()); // cFolders
+        d.extend_from_slice(&1u16.to_le_bytes()); // cFiles
+        d.extend_from_slice(&0u16.to_le_bytes()); // flags
+        d.extend_from_slice(&0u16.to_le_bytes()); // setID
+        d.extend_from_slice(&0u16.to_le_bytes()); // iCabinet
+        assert_eq!(d.len(), 0x24);
+        // Folder entry.
+        let data_start = coff_files + 16 + file_name.len() as u32 + 1;
+        d.extend_from_slice(&data_start.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&folder_type.to_le_bytes());
+        // File entry.
+        d.extend_from_slice(&(file_data.len() as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes()); // folder offset
+        d.extend_from_slice(&0u16.to_le_bytes()); // folder index
+        d.extend_from_slice(&[0u8; 6]); // date/time/attrs
+        d.extend_from_slice(file_name.as_bytes());
+        d.push(0);
+        assert_eq!(d.len(), data_start as usize);
+        // CFDATA block.
+        d.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        d.extend_from_slice(&(block_payload.len() as u16).to_le_bytes());
+        d.extend_from_slice(&(file_data.len() as u16).to_le_bytes());
+        d.extend_from_slice(&block_payload);
+        d
+    }
+
+    #[test]
+    fn cabinet_mszip_round_trips_and_lzx_is_reported() {
+        let payload = vec![0x5Au8; 0x5000];
+        let cab = build_cabinet(1, "87A1_0115.bin", &payload);
+        let files = unpack_cabinet(&cab).expect("unpack mszip");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "87A1_0115.bin");
+        assert_eq!(files[0].data, payload);
+        let blobs = find_blobs(&cab);
+        assert!(blobs.iter().any(|b| b.kind.contains("MSZIP cabinet")));
+
+        let lzx = build_cabinet(3, "x.bin", &[1, 2, 3]);
+        let blobs = find_blobs(&lzx);
+        assert!(blobs.iter().any(|b| b.kind.contains("LZX cabinet")));
+        let err = unpack_cabinet(&lzx).unwrap_err();
+        assert!(err.contains("LZX"), "err: {err}");
+    }
+
+    #[test]
+    fn dell_pfs_entries_are_listed() {
+        let mut payload = vec![0u8; 0x58 + 0x1000];
+        // Entry GUID bytes (any), header version 2 at +0x10.
+        payload[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+        payload[0x28..0x2C].copy_from_slice(&0x1000u32.to_le_bytes()); // DataSize
+        payload[0x58..0x58 + 4].copy_from_slice(b"_FVH");
+        let mut d = Vec::new();
+        d.extend_from_slice(b"PFS.HDR.");
+        d.extend_from_slice(&2u32.to_le_bytes());
+        d.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        d.extend_from_slice(&payload);
+        let blobs = find_blobs(&d);
+        let entry = blobs
+            .iter()
+            .find(|b| b.kind.contains("Dell PFS entry"))
+            .expect("pfs entry");
+        assert_eq!(entry.offset, 0x10 + 0x58);
+        assert_eq!(entry.len, 0x1000);
+        assert!(blobs.iter().any(|b| b.kind.contains("Dell PFS container")));
+    }
+
+    #[test]
+    fn ec_v2_finds_kb9542_signature() {
+        let mut d = vec![0u8; 0x20000];
+        d[0x1000..0x1006].copy_from_slice(b"KB9542");
+        let img = firmware_from(d);
+        let cands = ec_candidates_v2(&img);
+        assert!(cands
+            .iter()
+            .any(|c| c.offset == 0x1000 && c.signature == "KB9542"));
     }
 }

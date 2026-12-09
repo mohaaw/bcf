@@ -35,7 +35,7 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 |--------|-----|
 | Windows only | **Windows, macOS, Linux** (native GUI on all three) |
 | Opaque operations | **Plain-language explanations** for every finding |
-| Limited device support | **65 machine families** across 32 vendors |
+| Limited device support | **81 machine families** across 32 vendors, incl. 2025 HP/Dell/Lenovo lines |
 | No chip database | **58 SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
 | Licence keys / paid tiers | **Completely free, MIT licensed** — no keys, no telemetry, no accounts |
 | Single-purpose | **Unified toolkit**: inspect, extract, compare, repair, learn |
@@ -80,6 +80,9 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Region mapping:** Descriptor, BIOS, ME/TXE, GbE, Platform Data, EC, and more — with **overlap and out-of-range warnings**
 - **UEFI volume parsing:** Files, GUIDs, checksums, section types, and **LZMA-compressed sections expanded in memory** so hidden volumes and files are still listed
 - **Hidden update layers:** Management Engine / TXE firmware version and Intel microcode updates (revision, date, signature)
+- **CSME manifest decoding:** exact version, build date, SVN, SKU (CON/COR/SLM/CHR) and platform from the `$MN2` manifest for ME/CSME 11–21
+- **Protection detection:** HP Sure Start, Endpoint Security Controller, HP BID, Absolute Computrace, Boot Guard and AMI BIOS Guard (PFAT) markers — with a clear "protected platform" warning before you edit
+- **FIT table reading:** microcode, startup ACM, Key/Boot Policy Manifest entries and descriptor protected ranges — "what will the hardware refuse?"
 - **String extraction:** Readable text with byte offsets (serials, versions, vendor strings)
 - **Checksums:** SHA-256, CRC32, Adler-32, plus firmware-volume checksums
 - **Smart matching:** Suggests machine families and flash chips by image size
@@ -88,6 +91,10 @@ These are standard OS protections for unsigned software. **Code signing certific
 - Scan OEM update packages **without executing them**
 - Lists every raw firmware candidate: kind, offset, size, description
 - One-click extract → opens directly in inspector
+- **Dell:** HDR BIOS/ME blobs, `.rcv` recovery images and PFS container entries
+- **HP:** SoftPaq (7z-SFX) → Winflash/BIOSUpdate payloads → AMI UCP `@AMI` modules, with BIOS family/version from `XXX_MMmm` names; ROM.CAB cabinets unpack offline (LZX cabinets are reported honestly as unsupported)
+- **Lenovo:** InnoSetup/Insyde wrapper detection with static payload scan; fwupd/LVFS `.cab` cabinets unpack to signed capsules
+- **AMI PFAT (BIOS Guard):** component extraction bounded to the descriptor BIOS-region size, nested PFAT and trailing OEM data — with a warning that merged components are not automatically a flashable image
 
 ### ⚖️ Compare & Report
 - **Byte-level comparison** of two images with region-aware difference map
@@ -111,12 +118,17 @@ These are standard OS protections for unsigned software. **Code signing certific
 | **Capsule extract** | Pull payload from UEFI capsule |
 | **Pad/resize** | Match exact flash chip size |
 | **Blank image / split dump** | Create empty image or split in half |
+| **VSS variable clear** | Structured UEFI settings-store view; clear one named variable (password clearing prefers this over the heuristic) |
+| **Dual-chip split / combine** | Split at descriptor-region boundaries (not equal halves), per-region files, join two chip files |
+| **Descriptor rebuild** | Copy a donor/backup flash descriptor into a new file, with layout warnings |
+| **EC firmware v2** | KB9542 / ITE IT82xx/IT85xx candidates sized and 0xFF-padded to the EC region |
+| **Hex view** | Read-only byte view with region/volume/file overlay at any offset |
 
 ### 📚 Know Before You Flash (Built-in Reference)
-- **65 machine families** / 32 vendors: ThinkPad, Latitude, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
+- **81 machine families** / 32 vendors: ThinkPad (incl. X1 Carbon G12/G13, T14 Gen 5/6), Latitude/Dell Pro, XPS 9440/9640, EliteBook X G1i/G1a, ZBook Fury G11, OMEN 16/17, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
 - **58 SPI flash chips:** Capacity, voltage, package, JEDEC ID, erase geometry, page size, **programmer/adapter requirements**
 - **12 BIOS maker profiles:** How to recognise each firmware family, its layout, its update file and its recovery route
-- **27 guide articles** + **45-term glossary**: Layouts, flashing, recovery, security, privacy, voltage safety, legal boundaries
+- **30 guide articles** + **53-term glossary**: Layouts, flashing, recovery, security (Sure Start, CSME 16–21, LVFS), privacy, voltage safety, legal boundaries
 - **JEDEC ID lookup** in-app
 
 ### ⚡ Modern UX
@@ -271,7 +283,7 @@ source "$HOME/.cargo/env"
 # 4. Build release
 cargo build --release
 
-# 5. Run tests (41 unit tests)
+# 5. Run tests (76 unit tests)
 cargo test
 
 # 6. Run
@@ -310,8 +322,10 @@ cargo test
 
 - [ ] ARM64 Windows build
 - [ ] Flatpak / Snap / AppImage
-- [ ] More vendor package formats (Dell `.exe`, HP `.bin`, etc.)
-- [ ] AMD PSP / Intel CSME region parsing
+- [x] More vendor package formats (Dell HDR/PFS, HP SoftPaq/@AMI, PFAT, MSZIP cabinets)
+- [x] Intel CSME manifest parsing (generations 11–21)
+- [ ] AMD PSP region parsing
+- [ ] CLI mode (`bcf analyze|compare|extract|stock --json`)
 - [ ] Plugin API for custom region handlers
 - [ ] Localization (i18n)
 - [ ] CLI mode for automation

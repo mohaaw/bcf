@@ -28,6 +28,15 @@ pub fn image_report(img: &FirmwareImage) -> String {
     if let Some(v) = &img.me_version {
         s.push_str(&format!("- Management Engine / TXE: {v}\n"));
     }
+    if let Some(c) = &img.cse_manifest {
+        s.push_str(&format!("- CSME manifest: {c}\n"));
+    }
+    if !img.protections.is_empty() {
+        s.push_str(&format!(
+            "- Protections detected: {}\n",
+            img.protections.join(", ")
+        ));
+    }
     if !img.microcodes.is_empty() {
         s.push_str(&format!(
             "- Intel microcode updates: {} (newest {})\n",

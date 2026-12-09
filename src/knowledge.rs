@@ -306,6 +306,50 @@ pub const ARTICLES: &[Article] = &[
             "Neither number is a security judgement by itself. They are simply facts that help you tell images apart and confirm that a transplant kept the right pieces.",
         ],
     },
+    Article {
+        title: "HP Sure Start: why your edit reverted",
+        category: "Security",
+        summary: "Business HP machines watch their own firmware and restore it if it changes.",
+        body: &[
+            "HP Sure Start (with the Endpoint Security Controller on current business models) keeps a protected copy of the BIOS and, on newer generations, of the Management Engine firmware too. It compares the running firmware against that copy at start-up.",
+            "If your edit differs, the machine can reject it silently, or restore the original on the next boot — which looks exactly like the repair 'did nothing'. Edited descriptor or ME regions are the most common trigger.",
+            "This app detects Sure Start, Endpoint Security Controller and HP BID markers in an image and warns you before you build an ME edit. The warning does not mean the machine is broken; it means vendor-signed, self-healing firmware is in charge.",
+            "Practical route: keep two verified backups, work on a copy, and expect signed business models to refuse unsigned edits. There is no supported way to make such a machine accept arbitrary firmware.",
+        ],
+    },
+    Article {
+        title: "Dell BIOS_IMG.rcv and the Ctrl+Esc recovery flow",
+        category: "Recovery",
+        summary: "Dell's recovery image is a plain descriptor image with a recovery name.",
+        body: &[
+            "On many Dell laptops the emergency recovery reads a file named BIOS_IMG.rcv from a FAT32 USB stick while Ctrl+Esc is held at power-on. It is used when a normal update was interrupted and the machine no longer starts.",
+            "The .rcv file is usually a full Intel descriptor image — the same payload that sits inside the signed DUP update executable, sometimes byte-identical to it. It can be opened and inspected like any other dump in this app.",
+            "Dell HDR capsules carry the BIOS and ME pieces separately, starting with the signatures 02 02 70 02 (BIOS) and 20 20 80 0F (ME). The stock builder lists those candidates without running the update executable.",
+            "Recovery only helps with a file for your exact model. Keep the original backup copy above all else; a recovery image from another model can still leave the machine unbootable.",
+        ],
+    },
+    Article {
+        title: "Lenovo LVFS / fwupd signed capsules",
+        category: "Basics",
+        summary: "Linux firmware updates arrive as signed capsules, and this app reads them statically.",
+        body: &[
+            "Lenovo publishes many ThinkPad updates through LVFS (the Linux Vendor Firmware Service), downloaded with fwupd as .cab cabinets containing signed UEFI capsules.",
+            "Capsule listings on LVFS often flag 'Contains Intel Boot Guard' and 'Contains Absolute Computrace Agent' — both mean the firmware is verified at boot, so edited images will usually be refused.",
+            "The stock builder recognises fwupd cabinets (MSZIP compression) and UEFI capsules, and lists the raw payload as a candidate. It never runs the vendor updater.",
+            "If you simply want stock firmware for your own machine, the capsule payload from LVFS is the same code the Windows updater writes. Keep your chip backup before flashing anything extracted from a capsule.",
+        ],
+    },
+    Article {
+        title: "CSME 16-21: what changed since ME 11",
+        category: "Security",
+        summary: "Newer Intel service-engine firmware needs generation-aware handling, not blind erasing.",
+        body: &[
+            "Intel's Management Engine became 'CSME' from version 11 onward. Generations 16.1, 17, 18, 19, 20 and 21 ship in 2022-2026 laptops and are identified by a signed partition manifest ($MN2) inside the ME region.",
+            "The manifest carries the exact version (for example 16.1.30.2264), the build date and a security version number. The long version string adds the SKU (CON consumer, COR corporate, SLM slim, CHR) and platform (H, LP, V, N). This app reads the manifest first and only falls back to text heuristics when none exists.",
+            "On CSME 16 and newer the old 'set HAP and forget it' trick is often ignored on signed business platforms, and blanking the ME region without a matching donor (same SKU and platform, VPD preserved) usually prevents booting.",
+            "Match donors by the full SKU+platform string, keep a verified backup of every chip, and treat protected-platform warnings as a stop sign for blind ME erasing.",
+        ],
+    },
 ];
 
 pub const GLOSSARY: &[Term] = &[
@@ -354,6 +398,14 @@ pub const GLOSSARY: &[Term] = &[
     Term { term: "AGESA", meaning: "AMD's boot code library; its name appears inside AMD firmware." },
     Term { term: "LZMA", meaning: "A compression method used inside UEFI volumes to save space." },
     Term { term: "FFS section", meaning: "A typed block inside an FFS file: code, data, or a compressed container." },
+    Term { term: "PFAT", meaning: "AMI Platform Firmware Armoring Technology (BIOS Guard): update components in signed sections; merged parts are not automatically a flashable image." },
+    Term { term: "BIOS Guard", meaning: "AMI's firmware-armoring scheme (PFAT). Not Intel Boot Guard: different mechanism, similar name." },
+    Term { term: "DUP", meaning: "Dell's signed update package executable; its payload can often be read statically instead of running it." },
+    Term { term: "LVFS", meaning: "Linux Vendor Firmware Service: publishes signed firmware capsules that the fwupd tool downloads as cabinets." },
+    Term { term: "BID", meaning: "HP BIOS ID: the family identifier (for example in BID.bin or XXX_MMmm.bin names) stamped on HP business firmware." },
+    Term { term: "CSME", meaning: "Intel Converged Security and Management Engine: the ME firmware family from generation 11 onward." },
+    Term { term: "Sure Start", meaning: "HP's self-healing firmware protection: it watches BIOS (and newer ME) firmware and restores it when tampering is detected." },
+    Term { term: "VSS", meaning: "The UEFI variable store inside the BIOS region: structured settings records with names and GUIDs (NVAR entries)." },
 ];
 
 /// Whether an article matches a search query (empty matches everything).

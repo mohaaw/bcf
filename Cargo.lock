@@ -112,6 +112,7 @@ name = "bcf"
 version = "1.2.0"
 dependencies = [
  "eframe",
+ "flate2",
  "winresource",
 ]
 

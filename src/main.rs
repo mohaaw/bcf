@@ -9,14 +9,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod chips;
+mod cse;
 mod devices;
 mod edit;
 mod firmware;
+mod fit;
 mod knowledge;
+mod pfat;
 mod repair;
 mod report;
+mod smbios;
 mod toolkit;
 mod ui_kit;
+mod vss;
 
 use std::path::{Path, PathBuf};
 
@@ -88,7 +93,7 @@ fn install_theme(ctx: &egui::Context, a: Appearance) {
     style.spacing.interact_size.y = 26.0;
     style.animation_time = if a.motion { 0.18 } else { 0.0 };
     ctx.set_style(style);
-    let _ = ctx.set_zoom_factor(a.scale);
+    ctx.set_zoom_factor(a.scale);
 }
 
 // ---------------------------------------------------------------------------
@@ -103,6 +108,7 @@ enum Tab {
     Regions,
     Volumes,
     Strings,
+    Hex,
     Compare,
     Fix,
     Create,
@@ -114,13 +120,14 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 14] = [
+    const ALL: [Tab; 15] = [
         Tab::Home,
         Tab::Open,
         Tab::Overview,
         Tab::Regions,
         Tab::Volumes,
         Tab::Strings,
+        Tab::Hex,
         Tab::Compare,
         Tab::Fix,
         Tab::Create,
@@ -139,6 +146,7 @@ impl Tab {
             Tab::Regions => "Regions",
             Tab::Volumes => "Volumes",
             Tab::Strings => "Strings",
+            Tab::Hex => "Hex view",
             Tab::Compare => "Compare",
             Tab::Fix => "Fix",
             Tab::Create => "Create",
@@ -158,8 +166,9 @@ impl Tab {
             Tab::Regions => Icon::Grid,
             Tab::Volumes => Icon::Bars,
             Tab::Strings => Icon::Text,
+            Tab::Hex => Icon::Hex,
             Tab::Compare => Icon::Compare,
-            Tab::Fix => Icon::Wrench,
+            Tab::Fix => Icon::Shield,
             Tab::Create => Icon::Plus,
             Tab::Stock => Icon::Box,
             Tab::Tools => Icon::Gear,
@@ -176,6 +185,7 @@ impl Tab {
                 | Tab::Regions
                 | Tab::Volumes
                 | Tab::Strings
+                | Tab::Hex
                 | Tab::Compare
                 | Tab::Fix
                 | Tab::Create
@@ -191,6 +201,7 @@ impl Tab {
             Tab::Regions => "descriptor map extract region",
             Tab::Volumes => "uefi firmware volume files guid",
             Tab::Strings => "text serial version vendor search",
+            Tab::Hex => "hex bytes view offset dump overlay",
             Tab::Compare => "diff backup second file check",
             Tab::Fix => "repair me engine password nvram clear",
             Tab::Create => "edit mac replace pad resize blank split checksum capsule",
@@ -227,22 +238,12 @@ enum Cmd {
     CompareFile,
 }
 
+#[derive(Default)]
 struct Palette {
     open: bool,
     query: String,
     selected: usize,
     focus_pending: bool,
-}
-
-impl Default for Palette {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            selected: 0,
-            focus_pending: false,
-        }
-    }
 }
 
 /// A small built-in file browser, so the app is usable without typing paths.
@@ -312,6 +313,7 @@ struct App {
     stock_blobs: Vec<toolkit::Blob>,
     stock_selected: usize,
     stock_save: String,
+    cab_files: Vec<(String, Vec<u8>)>,
 
     // Tools.
     donor_input: String,
@@ -319,10 +321,18 @@ struct App {
     me_info: Option<toolkit::MeInfo>,
     ec_splits: Vec<toolkit::EcSplit>,
     ec_hints: Vec<(usize, String)>,
+    ec_v2: Vec<toolkit::EcCandidate>,
     nvram: Vec<toolkit::NvarEntry>,
     nvram_wipe: bool,
     msdm: Option<toolkit::Msdm>,
     identity: Vec<toolkit::Identity>,
+    vss_name_input: String,
+    vss_entries: Vec<vss::VssEntry>,
+    smbios_info: Option<smbios::SmbiosInfo>,
+    ack_protected: bool,
+    hex_offset_input: String,
+    combine_a_input: String,
+    combine_b_input: String,
 
     status: Vec<String>,
 
@@ -382,15 +392,24 @@ impl Default for App {
             stock_blobs: Vec::new(),
             stock_selected: 0,
             stock_save: String::new(),
+            cab_files: Vec::new(),
             donor_input: String::new(),
             donor_region: 2,
             me_info: None,
             ec_splits: Vec::new(),
             ec_hints: Vec::new(),
+            ec_v2: Vec::new(),
             nvram: Vec::new(),
             nvram_wipe: true,
             msdm: None,
             identity: Vec::new(),
+            vss_name_input: String::new(),
+            vss_entries: Vec::new(),
+            smbios_info: None,
+            ack_protected: false,
+            hex_offset_input: String::from("0"),
+            combine_a_input: String::new(),
+            combine_b_input: String::new(),
             status: vec!["Welcome to BCF. Drag a firmware file or a vendor update onto the window, or use Home to pick a job.".to_string()],
             appearance: Appearance::default(),
             applied_appearance: None,
@@ -419,10 +438,11 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let appearance = ui_kit::load_appearance();
         install_theme(&cc.egui_ctx, appearance);
-        let mut app = Self::default();
-        app.appearance = appearance;
-        app.applied_appearance = Some(appearance);
-        app
+        App {
+            appearance,
+            applied_appearance: Some(appearance),
+            ..Self::default()
+        }
     }
 
     fn notify(&mut self, kind: ToastKind, msg: impl Into<String>) {
@@ -486,6 +506,11 @@ impl App {
         self.nvram.clear();
         self.msdm = None;
         self.identity.clear();
+        self.ec_v2.clear();
+        self.vss_entries.clear();
+        self.smbios_info = None;
+        self.ack_protected = false;
+        self.hex_offset_input = "0".to_string();
         self.password_hits.clear();
         self.selected_region = None;
         self.selected_block = None;
@@ -518,7 +543,6 @@ impl App {
     }
 
     fn load_stock(&mut self, path: &Path, bytes: Vec<u8>) {
-        let n = bytes.len();
         let blobs = toolkit::find_blobs(&bytes);
         let first = blobs
             .iter()
@@ -530,14 +554,16 @@ impl App {
             .unwrap_or(0);
         self.stock_selected = first;
         self.stock_blobs = blobs;
+        self.cab_files = toolkit::unpack_cabinet(&bytes)
+            .map(|files| files.into_iter().map(|f| (f.name, f.data)).collect())
+            .unwrap_or_default();
         self.stock_input = path.display().to_string();
         self.stock_save = suggested_output(path, "-stock");
+        let described = toolkit::describe_file(path, &bytes);
         self.stock_source = Some((path.display().to_string(), bytes));
         self.tab = Tab::Stock;
         self.log(format!(
-            "Scanned {} ({}). Found {} candidate(s).",
-            path.display(),
-            firmware::format_size(n),
+            "Scanned {described}. Found {} candidate(s).",
             self.stock_blobs.len()
         ));
     }
@@ -1092,7 +1118,13 @@ impl App {
             ("Start", &[Tab::Home, Tab::Open]),
             (
                 "Understand",
-                &[Tab::Overview, Tab::Regions, Tab::Volumes, Tab::Strings],
+                &[
+                    Tab::Overview,
+                    Tab::Regions,
+                    Tab::Volumes,
+                    Tab::Strings,
+                    Tab::Hex,
+                ],
             ),
             (
                 "Build & repair",
@@ -1255,6 +1287,7 @@ impl App {
                     Tab::Regions => self.ui_regions(ui),
                     Tab::Volumes => self.ui_volumes(ui),
                     Tab::Strings => self.ui_strings(ui),
+                    Tab::Hex => self.ui_hex(ui),
                     Tab::Compare => self.ui_compare(ui),
                     Tab::Fix => self.ui_fix(ui),
                     Tab::Create => self.ui_create(ui),
@@ -1719,6 +1752,8 @@ impl App {
                 sha,
                 warnings,
                 notes,
+                cse_manifest,
+                protections,
             ) = {
                 let img = self.image.as_ref().unwrap();
                 (
@@ -1746,6 +1781,8 @@ impl App {
                     img.checksums.sha256_hex(),
                     img.warnings.clone(),
                     img.notes.clone(),
+                    img.cse_manifest.clone(),
+                    img.protections.clone(),
                 )
             };
 
@@ -1778,6 +1815,27 @@ impl App {
                         });
                 }
             });
+
+            if !protections.is_empty() {
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(BAD.gamma_multiply(0.16))
+                    .corner_radius(9)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Protected platform — check before editing")
+                                .strong()
+                                .color(BAD),
+                        );
+                        for p in &protections {
+                            ui.label(format!("• {p}"));
+                        }
+                        ui.label(
+                            "This image appears to come from a protected platform (HP Sure Start / signed firmware): edits may be rejected or automatically reverted. Keep your verified backup.",
+                        );
+                    });
+            }
 
             if !regions.is_empty() {
                 ui.add_space(10.0);
@@ -1846,6 +1904,9 @@ impl App {
                     }
                     if let Some(v) = &me_version {
                         kv(ui, "ME / TXE version", v);
+                    }
+                    if let Some(c) = &cse_manifest {
+                        kv(ui, "CSME manifest", c);
                     }
                     if microcode_count > 0 {
                         kv(
@@ -2479,7 +2540,41 @@ impl App {
                     ui.selectable_value(&mut self.me_mode, repair::MeMode::Erase, "Erase region");
                 });
                 ui.label(egui::RichText::new(self.me_mode.label()).italics().color(egui::Color32::GRAY));
-                if ui.button("Build ME-cleaned image").clicked() {
+                let (guidance, protected) = self
+                    .image
+                    .as_ref()
+                    .map(|img| {
+                        let version = img.me_version.clone().unwrap_or_default();
+                        let protected = !img.protections.is_empty()
+                            || img.warnings.iter().any(|w| w.contains("Protected platform"));
+                        (
+                            cse::service_guidance(
+                                cse::major_of(&version),
+                                &version,
+                                protected,
+                            ),
+                            protected,
+                        )
+                    })
+                    .unwrap_or_default();
+                for line in &guidance {
+                    ui.label(egui::RichText::new(line).size(11.0).color(WARN));
+                }
+                let gate = protected && self.me_mode == repair::MeMode::Erase && !self.ack_protected;
+                if protected && self.me_mode == repair::MeMode::Erase {
+                    ui.checkbox(&mut self.ack_protected, "I understand this protected platform may reject or revert a blanked ME region, and I have a verified backup");
+                    if gate {
+                        ui.label(
+                            egui::RichText::new("ME erase is held until you tick the box above.")
+                                .color(BAD)
+                                .strong(),
+                        );
+                    }
+                }
+                if ui
+                    .add_enabled(!gate, egui::Button::new("Build ME-cleaned image"))
+                    .clicked()
+                {
                     let img = self.image.as_ref().unwrap();
                     let out = repair::clean_me(img, self.me_mode);
                     let msg = out.summary.clone();
@@ -2826,6 +2921,42 @@ impl App {
                     .italics()
                     .color(egui::Color32::GRAY),
                 );
+                if !self.cab_files.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Files unpacked from the cabinet (MSZIP/stored)")
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.label(
+                            "Decoded offline from the cabinet in this package. Nothing was executed. Save a file, then open it here to inspect it."
+                                .to_string(),
+                        );
+                        let mut cab_save: Option<usize> = None;
+                        for (i, (name, data)) in self.cab_files.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{name} · {}", firmware::format_size(data.len())));
+                                if ui.small_button("Save file").clicked() {
+                                    cab_save = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = cab_save {
+                            let (name, data) = self.cab_files[i].clone();
+                            let safe: String = name
+                                .chars()
+                                .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+                                .collect();
+                            let target = PathBuf::from(self.stock_save.trim())
+                                .parent()
+                                .map(|p| p.join(&safe))
+                                .unwrap_or_else(|| PathBuf::from(safe));
+                            self.save_bytes(&target.clone(), &data, "cabinet file");
+                        }
+                    });
+                }
+
                 ui.add_space(4.0);
 
                 if self.stock_blobs.is_empty() {
@@ -3185,6 +3316,71 @@ impl App {
                 });
             });
 
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Two-chip boards (region-aware)").strong().color(ACCENT));
+                ui.label("Split at a descriptor-region boundary instead of equal halves, save one file per region, or join two chip files back together. Every output is a new file.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Split into two chips by region").clicked() {
+                        let parts = self.image.as_ref().and_then(edit::split_dual_chip);
+                        match parts {
+                            Some((a, b, at)) => {
+                                let (p1, p2) = self
+                                    .image
+                                    .as_ref()
+                                    .map(|img| {
+                                        (
+                                            suggested_output(&img.path, "-chip1"),
+                                            suggested_output(&img.path, "-chip2"),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                self.log(format!("Splitting at region boundary 0x{at:08X}."));
+                                self.save_bytes(&PathBuf::from(p1), &a, "first chip");
+                                self.save_bytes(&PathBuf::from(p2), &b, "second chip");
+                            }
+                            None => self.log("This image has no mapped regions to split by region.".to_string()),
+                        }
+                    }
+                    if ui.button("Split into per-region files").clicked() {
+                        let parts = self.image.as_ref().map(edit::split_by_regions).unwrap_or_default();
+                        if parts.is_empty() {
+                            self.log("No mapped regions to split out.".to_string());
+                        } else {
+                            let parent = self
+                                .image
+                                .as_ref()
+                                .and_then(|img| img.path.parent().map(|p| p.to_path_buf()))
+                                .unwrap_or_else(|| PathBuf::from("."));
+                            let count = parts.len();
+                            for (name, data) in &parts {
+                                self.save_bytes(&parent.join(name), data, "region file");
+                            }
+                            self.log(format!("Saved {count} region file(s)."));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.combine_a_input).desired_width(240.0).hint_text("chip 1 file (starts with descriptor)"));
+                    ui.add(egui::TextEdit::singleline(&mut self.combine_b_input).desired_width(240.0).hint_text("chip 2 file"));
+                    if ui.button("Combine two chips").clicked() {
+                        let pa = PathBuf::from(self.combine_a_input.trim().to_string());
+                        let pb = PathBuf::from(self.combine_b_input.trim().to_string());
+                        match (std::fs::read(&pa), std::fs::read(&pb)) {
+                            (Ok(a), Ok(b)) => {
+                                let out = edit::combine_two_chips(&a, &b);
+                                let msg = out.summary.clone();
+                                self.last_repair = Some(out);
+                                self.log(msg);
+                            }
+                            (Err(e), _) => self.log(format!("Could not read {}: {e}", pa.display())),
+                            (_, Err(e)) => self.log(format!("Could not read {}: {e}", pb.display())),
+                        }
+                    }
+                });
+            });
+
             self.ui_result(ui, "Last created image", "edited image");
         });
     }
@@ -3221,10 +3417,11 @@ impl App {
                 if let Some(me) = &self.me_info {
                     ui.add_space(4.0);
                     ui.label(format!(
-                        "Region 0x{:08X}–0x{:08X} · FPT at {} · {} partition(s)",
+                        "Region 0x{:08X}–0x{:08X} · FPT at {} (header {} B) · {} partition(s)",
                         me.start,
                         me.end,
                         me.fpt_offset.map(|o| format!("0x{o:08X}")).unwrap_or_else(|| "not found".to_string()),
+                        me.header_len,
                         me.entries.len()
                     ));
                     ui.label(format!(
@@ -3237,6 +3434,19 @@ impl App {
                             None => "not checked",
                         }
                     ));
+                    if me.manifest_offset.is_some() || me.cse_generation.is_some() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "CSME manifest: {} · platform {} · built {} · SVN {} · at {}",
+                                me.cse_generation.clone().unwrap_or_else(|| "unknown".to_string()),
+                                me.cse_platform.clone().unwrap_or_else(|| "unknown".to_string()),
+                                me.cse_date.clone().unwrap_or_else(|| "unknown".to_string()),
+                                me.cse_svn.map(|v| v.to_string()).unwrap_or_else(|| "unknown".to_string()),
+                                me.manifest_offset.map(|o| format!("0x{o:08X}")).unwrap_or_else(|| "unknown".to_string()),
+                            ))
+                            .color(ACCENT),
+                        );
+                    }
                     if !me.entries.is_empty() {
                         egui::Grid::new("fpt").num_columns(4).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
                             for h in ["Name", "Owner", "Offset", "Size"] {
@@ -3301,6 +3511,26 @@ impl App {
                     if ui.button("Browse…").clicked() {
                         self.open_picker(PickFor::Donor);
                     }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Rebuild descriptor from donor file above").clicked() {
+                        let p = PathBuf::from(self.donor_input.trim());
+                        match std::fs::read(&p) {
+                            Ok(bytes) => {
+                                let out = self
+                                    .image
+                                    .as_ref()
+                                    .map(|img| edit::rebuild_descriptor(img, &bytes));
+                                if let Some(out) = out {
+                                    let msg = out.summary.clone();
+                                    self.last_repair = Some(out);
+                                    self.log(msg);
+                                }
+                            }
+                            Err(e) => self.log(format!("Could not read {}: {e}", p.display())),
+                        }
+                    }
+                    ui.label("Copies the donor's flash descriptor into a new file — same-board backups only.");
                 });
                 ui.label(
                     egui::RichText::new(
@@ -3368,6 +3598,43 @@ impl App {
                         ui.label(format!("  • 0x{offset:08X} — {hint}"));
                     }
                 }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Find EC firmware candidates (v2)").clicked() {
+                        self.ec_v2 = self
+                            .image
+                            .as_ref()
+                            .map(toolkit::ec_candidates_v2)
+                            .unwrap_or_default();
+                        self.log(format!("{} EC candidate(s) found.", self.ec_v2.len()));
+                    }
+                    ui.label("KB9542 / ITE IT82xx / IT85xx signatures inside the BIOS region, sized to the descriptor EC region when present.");
+                });
+                let mut save_ec: Option<usize> = None;
+                for (i, c) in self.ec_v2.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "0x{:08X} — {} · {} · {}",
+                            c.offset,
+                            c.signature,
+                            firmware::format_size(c.len),
+                            if c.padded_to_region { "descriptor EC size (0xFF-padded)" } else { "to next boundary" }
+                        ));
+                        if ui.small_button("Save EC firmware").clicked() {
+                            save_ec = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = save_ec {
+                    let packed = self.image.as_ref().and_then(|img| {
+                        self.ec_v2
+                            .get(i)
+                            .map(|c| (suggested_output(&img.path, "-ecfw"), toolkit::ec_candidate_bytes(img, c)))
+                    });
+                    if let Some((out, bytes)) = packed {
+                        self.save_bytes(&PathBuf::from(out), &bytes, "EC firmware (0xFF-padded to region size)");
+                    }
+                }
             });
 
             ui.add_space(8.0);
@@ -3403,6 +3670,49 @@ impl App {
                         let wipe = self.nvram_wipe;
                         let out = self.image.as_ref().map(|img| toolkit::clear_nvram(img, wipe));
                         if let Some(out) = out {
+                            let msg = out.summary.clone();
+                            self.last_repair = Some(out);
+                            self.log(msg);
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("UEFI settings store (VSS)").strong().color(ACCENT));
+                ui.label("Structured view of the Aptio VSS variable store: named variables with GUIDs. Clearing by name touches only that variable; the blind NVRAM clear above and the password heuristic in Fix remain as labelled fallbacks.");
+                if ui.button("List VSS variables").clicked() {
+                    self.vss_entries = self.image.as_ref().map(vss::variables).unwrap_or_default();
+                    self.log(format!("{} VSS variable(s) found.", self.vss_entries.len()));
+                }
+                if !self.vss_entries.is_empty() {
+                    for e in self.vss_entries.iter().take(60) {
+                        ui.label(format!(
+                            "  • {} — {} · attributes 0x{:08X} · state 0x{:02X}{}",
+                            e.name,
+                            e.guid,
+                            e.attrs,
+                            e.state,
+                            if e.authenticated { " · authenticated" } else { "" }
+                        ));
+                    }
+                    if self.vss_entries.len() > 60 {
+                        ui.label(format!("… and {} more.", self.vss_entries.len() - 60));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vss_name_input)
+                            .desired_width(240.0)
+                            .hint_text("variable name, e.g. Setup"),
+                    );
+                    if ui.button("Clear variable by name").clicked() {
+                        let name = self.vss_name_input.trim().to_string();
+                        if name.is_empty() {
+                            self.log("Enter a variable name first (List shows the names in this image).".to_string());
+                        } else if let Some(img) = self.image.as_ref() {
+                            let out = vss::clear_variable(img, &name);
                             let msg = out.summary.clone();
                             self.last_repair = Some(out);
                             self.log(msg);
@@ -3490,9 +3800,114 @@ impl App {
                         }
                     }
                 }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Structured SMBIOS tables").strong().color(ACCENT));
+                ui.label("Parsed by structure type (0 BIOS, 1 System, 2 Board, 3 Chassis, 17 Memory…), instead of plain text search.");
+                if ui.button("Parse SMBIOS tables").clicked() {
+                    self.smbios_info = self.image.as_ref().and_then(|img| smbios::parse(&img.data));
+                    match &self.smbios_info {
+                        Some(info) => self.log(format!(
+                            "Parsed {} SMBIOS structure(s) from 0x{:08X}{} ({} system, entry point {}).",
+                            info.structures.len(),
+                            info.table_offset,
+                            info.version.as_ref().map(|v| format!(" ({v})")).unwrap_or_default(),
+                            info.count_type(1),
+                            info.entry_offset
+                                .map(|o| format!("0x{o:08X}"))
+                                .unwrap_or_else(|| "not found".to_string())
+                        )),
+                        None => self.log("No SMBIOS structure table was recognised in this image.".to_string()),
+                    }
+                }
+                if let Some(info) = &self.smbios_info {
+                    for line in info.summaries().iter().take(60) {
+                        ui.label(format!("  • {line}"));
+                    }
+                    if info.structures.len() > 60 {
+                        ui.label(format!("… and {} more.", info.structures.len() - 60));
+                    }
+                }
             });
 
             self.ui_result(ui, "Last tool result", "tool output");
+        });
+    }
+
+    fn ui_hex(&mut self, ui: &mut egui::Ui) {
+        if self.image.is_none() {
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Hex view (read-only)");
+            ui.label("Browse the raw bytes with the region and volume overlay. This view never edits the file; use Create/Fix to build a changed copy.");
+            let parse_off = |s: &str| -> usize {
+                let t = s.trim();
+                if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    usize::from_str_radix(hex, 16).unwrap_or(0)
+                } else {
+                    t.parse::<usize>().unwrap_or(0)
+                }
+            };
+            let total = self.image.as_ref().map(|i| i.size()).unwrap_or(0);
+            let mut offset = parse_off(&self.hex_offset_input).min(total);
+            ui.horizontal(|ui| {
+                ui.label("Offset (dec or 0x…):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hex_offset_input)
+                        .desired_width(160.0)
+                        .hint_text("0x100000"),
+                );
+                if ui.button("Jump to top").clicked() {
+                    offset = 0;
+                }
+                if ui.button("Previous page").clicked() {
+                    offset = offset.saturating_sub(512);
+                }
+                if ui.button("Next page").clicked() {
+                    offset = (offset + 512).min(total);
+                }
+                if ui.button("Go to BIOS region").clicked() {
+                    if let Some(img) = self.image.as_ref() {
+                        if let Some(r) = img.regions.iter().find(|r| r.index == 1) {
+                            offset = r.start;
+                        }
+                    }
+                }
+            });
+            self.hex_offset_input = format!("0x{offset:08X}");
+            let (page, overlay) = self
+                .image
+                .as_ref()
+                .map(|img| {
+                    let end = (offset + 512).min(img.data.len());
+                    let slice = if offset < end {
+                        img.data[offset..end].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let mut notes: Vec<String> = Vec::new();
+                    if let Some(r) = img.region_at(offset) {
+                        notes.push(format!("This page starts in the {} region (0x{:08X}–0x{:08X}).", r.name, r.start, r.end));
+                    }
+                    if let Some(v) = img.volume_at(offset) {
+                        notes.push(format!("Overlaps a firmware volume at 0x{:08X} ({}).", v.offset, firmware::format_size(v.size)));
+                    }
+                    if let Some(f) = img.file_at(offset) {
+                        notes.push(format!("Overlaps FFS file {} ({}) at 0x{:08X}.", f.guid, f.type_name, f.offset));
+                    }
+                    (slice, notes)
+                })
+                .unwrap_or_default();
+            for n in &overlay {
+                ui.label(egui::RichText::new(n).color(ACCENT).size(11.5));
+            }
+            ui.add_space(4.0);
+            if page.is_empty() {
+                ui.label("Nothing to show at that offset (past the end of the file).");
+            } else {
+                ui_kit::hex_dump(ui, &page, offset);
+            }
         });
     }
 
