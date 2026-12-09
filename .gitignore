@@ -1,6 +1,12 @@
 # Build output
 /target
 /dist
+/dist-installer
+/build
+/squashfs-root
+# Local per-OS release staging (AppImage/exe copies). The canonical
+# downloads live on the GitHub Releases page, not in git.
+/release
 
 # The original Windows program this project replaces.
 # It is not ours to publish; the new app does not need it.

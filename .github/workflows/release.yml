@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows
+    name: Build Windows (portable exe + setup)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,23 +29,61 @@ jobs:
             windows-cargo-
       - name: Build
         run: cargo build --release
-      - name: Package
+      - name: Test
+        run: cargo test
+      - name: Package portable zip
         run: |
           $version = "${{ github.event.release.tag_name }}".TrimStart('v')
           $name = "bcf-$version-windows-x64"
           mkdir $name
           copy target\release\bcf.exe $name\
+          copy README.md $name\
+          copy LICENSE $name\
           Compress-Archive -Path $name\* -DestinationPath "$name.zip"
           echo "ARTIFACT=$name.zip" >> $env:GITHUB_ENV
-      - name: Upload artifact
+      - name: Upload portable zip
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}
+      - name: Standalone exe (double-click to run)
+        run: |
+          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          copy target\release\bcf.exe "bcf-$version-windows-x64.exe"
+          echo "ARTIFACT=bcf-$version-windows-x64.exe" >> $env:GITHUB_ENV
+      - name: Upload standalone exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ env.ARTIFACT }}
+      - name: Install Inno Setup if needed
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build installer (setup exe)
+        run: |
+          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          $ws = "${{ github.workspace }}"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "/DMySourceExe=$ws\target\release\bcf.exe" "/DMyIconFile=$ws\assets\bcf.ico" "/DMyLicenseFile=$ws\LICENSE" "/DMyReadmeFile=$ws\README.md" "/DMyNotesFile=$ws\packaging\windows\installer-notes.txt" /O"dist-installer" packaging\windows\bcf.iss
+          ls dist-installer
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: bcf-windows-setup
+          path: dist-installer/*.exe
+          if-no-files-found: error
       - name: Prepare SHA256
         run: |
-          $sha = (Get-FileHash ${{ env.ARTIFACT }} -Algorithm SHA256).Hash
-          echo "$sha *${{ env.ARTIFACT }}" >> SHA256SUMS.txt
+          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          foreach ($f in @("bcf-$version-windows-x64.zip", "bcf-$version-windows-x64.exe")) {
+            $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            echo "$sha *$f" >> SHA256SUMS.txt
+          }
+          $setup = Get-ChildItem dist-installer\*.exe | Select-Object -First 1
+          $sha = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+          echo "$sha *$($setup.Name)" >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Upload SHA256
         uses: actions/upload-artifact@v4
         with:
@@ -53,7 +91,7 @@ jobs:
           path: SHA256SUMS.txt
 
   build-macos:
-    name: Build macOS (universal)
+    name: Build macOS (universal .app)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,27 +117,54 @@ jobs:
         run: cargo build --release --target aarch64-apple-darwin
       - name: Build (Intel)
         run: cargo build --release --target x86_64-apple-darwin
-      - name: Create universal binary
+      - name: Test
+        run: cargo test
+      - name: Create app bundle
         run: |
           VERSION="${{ github.event.release.tag_name }}"
           VERSION="${VERSION#v}"
           NAME="bcf-$VERSION-macos-universal"
-          mkdir -p "$NAME"
+          APP="$NAME/BCF.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           lipo -create \
             target/aarch64-apple-darwin/release/bcf \
             target/x86_64-apple-darwin/release/bcf \
-            -output "$NAME/bcf"
+            -output "$APP/Contents/MacOS/bcf"
+          chmod +x "$APP/Contents/MacOS/bcf"
+          sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          cp assets/bcf.icns "$APP/Contents/Resources/bcf.icns"
+          cp README.md LICENSE "$NAME/"
           ditto -c -k --keepParent "$NAME" "$NAME.zip"
           echo "ARTIFACT=$NAME.zip" >> $GITHUB_ENV
+      - name: Create disk image (.dmg)
+        run: |
+          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${VERSION#v}"
+          NAME="bcf-$VERSION-macos-universal"
+          rm -rf dmg-staging && mkdir -p dmg-staging
+          cp -R "$NAME/BCF.app" dmg-staging/
+          ln -s /Applications dmg-staging/Applications
+          cp README.md dmg-staging/ 2>/dev/null || true
+          hdiutil create -volname "BCF" -srcfolder dmg-staging -ov -format UDZO "bcf-$VERSION-macos.dmg"
+          echo "DMG=bcf-$VERSION-macos.dmg" >> $GITHUB_ENV
+          ls -lh "bcf-$VERSION-macos.dmg"
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}
+      - name: Upload disk image
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DMG }}
+          path: ${{ env.DMG }}
       - name: Prepare SHA256
         run: |
-          sha=$(shasum -a 256 ${{ env.ARTIFACT }} | cut -d' ' -f1)
-          echo "$sha *${{ env.ARTIFACT }}" >> SHA256SUMS.txt
+          for f in ${{ env.ARTIFACT }} ${{ env.DMG }}; do
+            sha=$(shasum -a 256 "$f" | cut -d' ' -f1)
+            echo "$sha *$f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
       - name: Upload SHA256
         uses: actions/upload-artifact@v4
         with:
@@ -107,14 +172,14 @@ jobs:
           path: SHA256SUMS.txt
 
   build-linux:
-    name: Build Linux
+    name: Build Linux (AppImage + tarball)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux window libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev desktop-file-utils
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
@@ -131,24 +196,43 @@ jobs:
             linux-cargo-
       - name: Build
         run: cargo build --release
-      - name: Package
+      - name: Test
+        run: cargo test
+      - name: Package tarball
         run: |
           VERSION="${{ github.event.release.tag_name }}"
           VERSION="${VERSION#v}"
           NAME="bcf-$VERSION-linux-x64"
           mkdir -p "$NAME"
           cp target/release/bcf "$NAME/"
+          cp README.md LICENSE "$NAME/"
           tar -czf "$NAME.tar.gz" "$NAME"
           echo "ARTIFACT=$NAME.tar.gz" >> $GITHUB_ENV
-      - name: Upload artifact
+      - name: Upload tarball
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ARTIFACT }}
           path: ${{ env.ARTIFACT }}
+      - name: Build AppImage (one-click)
+        run: |
+          SKIP_BUILD=1 ./scripts/build-appimage.sh
+          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${VERSION#v}"
+          mv "dist/BCF-${VERSION}-x86_64.AppImage" "bcf-${VERSION}-linux-x64.AppImage"
+          chmod +x "bcf-${VERSION}-linux-x64.AppImage"
+          echo "APPIMAGE=bcf-${VERSION}-linux-x64.AppImage" >> $GITHUB_ENV
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APPIMAGE }}
+          path: ${{ env.APPIMAGE }}
       - name: Prepare SHA256
         run: |
-          sha=$(sha256sum ${{ env.ARTIFACT }} | cut -d' ' -f1)
-          echo "$sha *${{ env.ARTIFACT }}" >> SHA256SUMS.txt
+          for f in ${{ env.ARTIFACT }} ${{ env.APPIMAGE }}; do
+            sha=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "$sha *$f" >> SHA256SUMS.txt
+          done
+          cat SHA256SUMS.txt
       - name: Upload SHA256
         uses: actions/upload-artifact@v4
         with:
@@ -167,10 +251,15 @@ jobs:
       - name: Combine SHA256SUMS
         run: |
           cat artifacts/SHA256SUMS-*/SHA256SUMS.txt > SHA256SUMS.txt
+          sort -u SHA256SUMS.txt -o SHA256SUMS.txt
+          cat SHA256SUMS.txt
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/*/*.zip
             artifacts/*/*.tar.gz
+            artifacts/*/*.exe
+            artifacts/*/*.AppImage
+            artifacts/*/*.dmg
             SHA256SUMS.txt

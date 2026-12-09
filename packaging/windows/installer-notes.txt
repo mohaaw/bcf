@@ -1,0 +1,25 @@
+BCF - BIOS Creator and Fixer
+============================
+
+Thanks for installing BCF. It is a free, open-source (MIT) firmware
+inspector for Windows, macOS and Linux. Everything runs offline on your
+own files; BCF never touches hardware and never modifies a file you open -
+every repair or edit produces a new file that you choose.
+
+UNSIGNED BUILD - EXPECTED WINDOWS WARNING
+This installer is not code-signed (signing certificates cost hundreds of
+dollars a year), so Windows SmartScreen may show "Windows protected your
+PC" when you run the setup. Click "More info" then "Run anyway". This is
+normal for free open-source software and does not mean the file is unsafe -
+you can verify the SHA-256 fingerprint in SHA256SUMS.txt on the release
+page before running it. Never disable your antivirus; you do not need to.
+
+SAFETY
+Firmware is dangerous to write to a real chip. Keep at least one verified
+backup (read the chip twice and compare) before flashing anything. Modern
+machines verify firmware signatures, so edited images are often refused -
+BCF cannot create a vendor signature.
+
+Use BCF only on hardware you own or are authorised to service.
+
+Project: https://github.com/mohaaw/bcf

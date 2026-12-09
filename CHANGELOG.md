@@ -1,7 +1,41 @@
 # Changelog
 
 What changed in each version. Newest first. The version in `Cargo.toml` and the
-release tag (`v1.1.0`) must match.
+release tag (`v1.2.0`) must match.
+
+## 1.2.0 — the any-BIOS edition
+
+Completes the app for firmware from any major BIOS vendor.
+
+**Opens more of any BIOS**
+- Names the BIOS maker: AMI Aptio, AMI legacy, Insyde H2O, Phoenix SecureCore,
+  Award, Byosoft, coreboot, Apple EFI, Microsoft UEFI, EDK II and U-Boot.
+- Expands LZMA-compressed UEFI sections in memory, so volumes and files hidden
+  inside a real AMI/Insyde/Phoenix image are listed and marked as expanded.
+- Scans every descriptor region and the whole file for firmware volumes, then
+  removes duplicates.
+- Recognises AMD firmware directories (PSP/AMDF/AGESA) and coreboot images
+  instead of calling them unrecognised.
+- Reads the Management Engine / TXE firmware version and lists Intel microcode
+  updates with revision and date.
+
+**More reference data**
+- 14 more machine families (Framework 16, Steam Deck OLED, Legion Go, ROG Ally
+  X, Omen, TUF, Inspiron, Chromebook, Surface Laptop Studio, GL.iNet, MikroTik,
+  Synology, Pine64, Orange Pi), for 65 families across 32 vendors.
+- A new BIOS makers view with 12 profiles: era, layout, how to spot it, notes.
+- Four new guide articles and nine new glossary terms.
+
+**One-click installers (new packaging)**
+- Windows: `bcf-<version>-windows-x64-setup.exe` per-user installer (Start Menu,
+  uninstall entry, no admin rights) plus a standalone portable `.exe` that runs
+  by double-click. The exe carries an embedded icon and version information.
+- macOS: `bcf-<version>-macos.dmg` disk image containing **BCF.app** (universal
+  Intel + Apple silicon) — drag to Applications and open.
+- Linux: `bcf-<version>-linux-x64.AppImage` — one file, `chmod +x`, double-click;
+  bundles the X11/Wayland runtime libraries, no installation or root needed.
+- A proper application icon (`assets/bcf.png`, `.ico`, `.icns`, `.svg`, Linux
+  desktop entry) ships with the project.
 
 ## 1.1.0 — the interactive edition
 

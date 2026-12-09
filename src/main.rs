@@ -196,7 +196,7 @@ impl Tab {
             Tab::Create => "edit mac replace pad resize blank split checksum capsule",
             Tab::Stock => "vendor update exe cab cap zip extract",
             Tab::Tools => "ec msdm key identity nvram me txr donor",
-            Tab::Devices => "machine family chip flash jedec voltage",
+            Tab::Devices => "machine family chip flash jedec voltage bios maker",
             Tab::Learn => "guide article glossary help",
             Tab::About => "licence version settings shortcuts",
         }
@@ -271,6 +271,7 @@ enum DeviceView {
     Machines,
     Chips,
     Layouts,
+    BiosMakers,
 }
 
 struct App {
@@ -1708,6 +1709,10 @@ impl App {
                 vendor,
                 family,
                 version,
+                bios_vendor,
+                me_version,
+                microcode_count,
+                microcode_latest,
                 regions,
                 volumes,
                 files,
@@ -1724,6 +1729,14 @@ impl App {
                     img.vendor.clone(),
                     img.family.clone(),
                     img.version.clone(),
+                    img.bios_vendor.clone(),
+                    img.me_version.clone(),
+                    img.microcodes.len(),
+                    img.microcodes
+                        .iter()
+                        .map(|m| m.date_text())
+                        .max()
+                        .unwrap_or_default(),
                     img.regions
                         .iter()
                         .map(|r| (r.index, r.name.clone(), r.start, r.size()))
@@ -1819,6 +1832,9 @@ impl App {
                 .spacing([16.0, 4.0])
                 .show(ui, |ui| {
                     kv(ui, "Size", &format!("{} ({size} bytes)", firmware::format_size(size)));
+                    if let Some(b) = &bios_vendor {
+                        kv(ui, "BIOS maker", b);
+                    }
                     if let Some(v) = &vendor {
                         kv(ui, "Vendor hint", v);
                     }
@@ -1827,6 +1843,16 @@ impl App {
                     }
                     if let Some(v) = &version {
                         kv(ui, "Version hint", v);
+                    }
+                    if let Some(v) = &me_version {
+                        kv(ui, "ME / TXE version", v);
+                    }
+                    if microcode_count > 0 {
+                        kv(
+                            ui,
+                            "Microcode updates",
+                            &format!("{microcode_count} (newest {microcode_latest})"),
+                        );
                     }
                     kv(ui, "Regions", &regions.len().to_string());
                     kv(ui, "Volumes", &volumes.to_string());
@@ -2096,22 +2122,36 @@ impl App {
         let Some(img) = &self.image else { return };
         ui.heading("UEFI firmware volumes");
         if img.volumes.is_empty() {
-            ui.label("No UEFI firmware volumes were parsed. The image may be legacy, compressed or encrypted.");
+            ui.label("No UEFI firmware volumes were parsed. The image may be legacy, compressed with an unsupported format, or encrypted.");
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (vi, v) in img.volumes.iter().enumerate() {
                 let title = format!(
-                    "Volume {} · 0x{:08X} · {} · {} files · checksum {}",
+                    "Volume {} · 0x{:08X} · {} · {} files · checksum {}{}",
                     vi + 1,
                     v.offset,
                     firmware::format_size(v.size),
                     v.files.len(),
-                    if v.checksum_ok { "ok" } else { "bad" }
+                    if v.checksum_ok { "ok" } else { "bad" },
+                    if v.compressed {
+                        " · inside compressed data"
+                    } else {
+                        ""
+                    }
                 );
                 egui::CollapsingHeader::new(title)
                     .id_salt(vi)
                     .show(ui, |ui| {
+                        if v.compressed {
+                            ui.label(
+                                egui::RichText::new(
+                                    "This volume was expanded from a compressed section. Its offsets are positions in the expanded data, not in the file on disk.",
+                                )
+                                .size(10.5)
+                                .color(MUTED),
+                            );
+                        }
                         egui::Grid::new(("files", vi))
                             .num_columns(4)
                             .striped(true)
@@ -3471,6 +3511,7 @@ impl App {
                 (DeviceView::Machines, "Machines"),
                 (DeviceView::Chips, "Flash chips"),
                 (DeviceView::Layouts, "Configurations"),
+                (DeviceView::BiosMakers, "BIOS makers"),
             ] {
                 let selected = self.device_view == view;
                 if ui_kit::filter_pill(ui, label, selected, self.appearance.motion) {
@@ -3483,6 +3524,7 @@ impl App {
             DeviceView::Machines => self.ui_device_machines(ui),
             DeviceView::Chips => self.ui_device_chips(ui),
             DeviceView::Layouts => self.ui_device_layouts(ui),
+            DeviceView::BiosMakers => self.ui_device_bios_makers(ui),
         }
     }
 
@@ -3749,6 +3791,29 @@ impl App {
         });
     }
 
+    fn ui_device_bios_makers(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.device_query)
+                .desired_width(300.0)
+                .hint_text("filter BIOS makers…"),
+        );
+        let results = devices::bios_makers(&self.device_query);
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(format!("{} makers", results.len())).color(MUTED));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for m in results {
+                egui::CollapsingHeader::new(format!("{} · {}", m.name, m.company))
+                    .id_salt(("bios-maker", m.name))
+                    .show(ui, |ui| {
+                        kv_line(ui, "Years", m.era);
+                        kv_line(ui, "Layout", m.layout);
+                        kv_line(ui, "How to spot it", m.identify);
+                        kv_line(ui, "Notes", m.notes);
+                    });
+            }
+        });
+    }
+
     fn ui_learn(&mut self, ui: &mut egui::Ui) {
         ui.heading("Learn");
         ui.label(
@@ -3869,6 +3934,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (n, label) in [
                 (devices::DEVICES.len(), "machine families"),
+                (devices::BIOS_MAKERS.len(), "BIOS makers"),
                 (chips::CHIPS.len(), "SPI flash chips"),
                 (knowledge::ARTICLES.len(), "guide articles"),
                 (knowledge::GLOSSARY.len(), "glossary terms"),
@@ -3918,8 +3984,9 @@ impl App {
             ui.label(egui::RichText::new("Licence and data").strong().color(ACCENT));
             ui.label("Released under the MIT licence: free to use, change and share, with the copyright notice kept.");
             ui.label(format!(
-                "Includes {} machine families, {} flash chips and {} guide articles. All of it is built into the program; it works offline and sends nothing anywhere.",
+                "Includes {} machine families, {} BIOS makers, {} flash chips and {} guide articles. All of it is built into the program; it works offline and sends nothing anywhere.",
                 devices::DEVICES.len(),
+                devices::BIOS_MAKERS.len(),
                 chips::CHIPS.len(),
                 knowledge::ARTICLES.len()
             ));

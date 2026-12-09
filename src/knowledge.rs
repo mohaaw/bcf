@@ -262,6 +262,50 @@ pub const ARTICLES: &[Article] = &[
             "If a machine is locked by a vendor service password, the lawful route is the vendor or an authorised repairer.",
         ],
     },
+    Article {
+        title: "Which BIOS maker wrote your firmware",
+        category: "Basics",
+        summary: "The logo on the case is not the company that wrote the firmware; the string scan can name it.",
+        body: &[
+            "Most PC firmware comes from a handful of companies: AMI (Aptio), Insyde (H2O), Phoenix (SecureCore), Award, Byosoft, or an open project such as coreboot.",
+            "Each one leaves its name and its own module names in the image. The overview screen shows the best match it found as the BIOS maker.",
+            "Knowing the maker helps you search for the right service manual, the right update package and the right recovery file name.",
+            "A machine maker (Lenovo, Dell, HP) usually rebrands another company's firmware, so both names can appear and both are useful.",
+        ],
+    },
+    Article {
+        title: "Why parts of a BIOS look empty: compressed volumes",
+        category: "Layout",
+        summary: "Real BIOS images squeeze most of their code, and this app expands the common LZMA form.",
+        body: &[
+            "To fit in a small chip, firmware stores many modules in compressed sections: a small header, then a compressed block.",
+            "The most common form is LZMA. AMI, Insyde and Phoenix all use it. This app expands LZMA sections in memory and lists the volumes and files inside them.",
+            "Volumes found this way are marked as being inside compressed data. Their offsets are positions in the expanded data, not in the original file.",
+            "If a section uses a different compression, the app says so instead of pretending the image is empty. Nothing is written back to your file.",
+        ],
+    },
+    Article {
+        title: "AMD images do not use an Intel descriptor",
+        category: "Layout",
+        summary: "AMD firmware has a different directory, so the region map will be empty and that is normal.",
+        body: &[
+            "Intel-style images begin with a flash descriptor that maps named regions. AMD images do not; they use a directory with signatures such as PSP, AMDF or AGESA.",
+            "That is why a perfectly good AMD dump can show no regions. The app labels it as an AMD firmware image and still scans the whole file for volumes.",
+            "Keep a full backup of an AMD image before editing anything. Many AMD platforms check signatures at boot.",
+            "On AMD boards the whole chip is one address space, so pad and resize tools matter more than region extraction.",
+        ],
+    },
+    Article {
+        title: "Microcode and ME firmware: the two hidden update layers",
+        category: "Basics",
+        summary: "A BIOS carries CPU patches and a small service processor firmware, and both have their own versions.",
+        body: &[
+            "Microcode is a patch for the CPU. Each update has a revision, a date and a processor signature. Vendors ship several inside one image.",
+            "The Management Engine (or TXE on low-power chips) is a separate processor inside the chipset with its own firmware version.",
+            "This app lists the microcode updates it finds and reads the ME version next to its header, so you can compare two dumps without guessing.",
+            "Neither number is a security judgement by itself. They are simply facts that help you tell images apart and confirm that a transplant kept the right pieces.",
+        ],
+    },
 ];
 
 pub const GLOSSARY: &[Term] = &[
@@ -302,6 +346,14 @@ pub const GLOSSARY: &[Term] = &[
     Term { term: "4-byte addressing", meaning: "The mode a flash chip needs above 16 MB so every address can be reached." },
     Term { term: "OROM", meaning: "Option ROM: firmware a card or controller runs during boot." },
     Term { term: "Microcode", meaning: "A CPU update blob that the firmware loads at boot." },
+    Term { term: "Aptio", meaning: "AMI's UEFI firmware family, found on many desktops and laptops." },
+    Term { term: "H2O", meaning: "Insyde's UEFI firmware family." },
+    Term { term: "SecureCore", meaning: "Phoenix's UEFI firmware family." },
+    Term { term: "CBFS", meaning: "Coreboot File System: the container coreboot uses instead of UEFI volumes." },
+    Term { term: "PSP", meaning: "AMD Platform Security Processor: a small processor with its own firmware directory." },
+    Term { term: "AGESA", meaning: "AMD's boot code library; its name appears inside AMD firmware." },
+    Term { term: "LZMA", meaning: "A compression method used inside UEFI volumes to save space." },
+    Term { term: "FFS section", meaning: "A typed block inside an FFS file: code, data, or a compressed container." },
 ];
 
 /// Whether an article matches a search query (empty matches everything).

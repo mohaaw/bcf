@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BCF — BIOS Creator and Fixer
+GenericName=Firmware Toolkit
+Comment=Inspect, compare, extract and repair BIOS/UEFI firmware images (offline, read-only to hardware)
+Exec=bcf %F
+Icon=bcf
+Terminal=false
+Categories=Utility;System;Monitor;
+Keywords=BIOS;UEFI;firmware;flash;descriptor;ME;NVAR;
+MimeType=application/octet-stream;x-scheme-handler/bcf;
+StartupNotify=true
+StartupWMClass=bcf

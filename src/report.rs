@@ -13,6 +13,9 @@ pub fn image_report(img: &FirmwareImage) -> String {
         img.size()
     ));
     s.push_str(&format!("- Detected: {}\n", img.platform.label()));
+    if let Some(b) = &img.bios_vendor {
+        s.push_str(&format!("- BIOS maker: {b}\n"));
+    }
     if let Some(v) = &img.vendor {
         s.push_str(&format!("- Vendor hint: {v}\n"));
     }
@@ -21,6 +24,21 @@ pub fn image_report(img: &FirmwareImage) -> String {
     }
     if let Some(v) = &img.version {
         s.push_str(&format!("- Version hint: {v}\n"));
+    }
+    if let Some(v) = &img.me_version {
+        s.push_str(&format!("- Management Engine / TXE: {v}\n"));
+    }
+    if !img.microcodes.is_empty() {
+        s.push_str(&format!(
+            "- Intel microcode updates: {} (newest {})\n",
+            img.microcodes.len(),
+            img.microcodes
+                .iter()
+                .map(|m| m.date_text())
+                .filter(|d| !d.is_empty())
+                .max()
+                .unwrap_or_else(|| "-".to_string())
+        ));
     }
     s.push_str(&format!("- SHA-256: {}\n", img.checksums.sha256_hex()));
     s.push_str(&format!(
@@ -48,12 +66,17 @@ pub fn image_report(img: &FirmwareImage) -> String {
         s.push_str("## Firmware volumes\n\n");
         for (i, v) in img.volumes.iter().enumerate() {
             s.push_str(&format!(
-                "- Volume {} at 0x{:08X}, {}, {} files, header checksum {}\n",
+                "- Volume {} at 0x{:08X}, {}, {} files, header checksum {}{}\n",
                 i + 1,
                 v.offset,
                 crate::firmware::format_size(v.size),
                 v.files.len(),
-                if v.checksum_ok { "ok" } else { "mismatch" }
+                if v.checksum_ok { "ok" } else { "mismatch" },
+                if v.compressed {
+                    " (expanded from compressed data)"
+                } else {
+                    ""
+                }
             ));
         }
         s.push('\n');

@@ -49,6 +49,7 @@ pub const VENDORS: &[&str] = &[
     "Framework",
     "Fujitsu",
     "Gigabyte",
+    "GL.iNet",
     "Google",
     "HP",
     "HPE",
@@ -57,12 +58,16 @@ pub const VENDORS: &[&str] = &[
     "Lenovo",
     "LG",
     "Microsoft",
+    "MikroTik",
     "MSI",
+    "Orange Pi",
     "Panasonic",
+    "Pine64",
     "Purism",
     "Razer",
     "Samsung",
     "Supermicro",
+    "Synology",
     "System76",
     "Toshiba",
     "Valve",
@@ -121,7 +126,137 @@ pub const DEVICES: &[Device] = &[
     Device { vendor: "Samsung", family: "Galaxy Book", kind: "Laptop", years: "2017-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16], package: "WSON-8", voltage: "1.8 V", recovery: "Vendor recovery tool", notes: "Thin chassis; low-voltage firmware part." },
     Device { vendor: "Lenovo", family: "Legion gaming", kind: "Laptop", years: "2017-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Vendor recovery tool", notes: "Large images with extra controller and graphics modules." },
     Device { vendor: "Microsoft", family: "Surface Studio / Surface Book", kind: "Desktop / laptop", years: "2015-2023", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "1.8 V", recovery: "Vendor recovery image on a USB stick", notes: "Soldered low-voltage chip; the recovery image also restores the UEFI settings store." },
+    Device { vendor: "Framework", family: "Laptop 16", kind: "Laptop", years: "2023-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Documented recovery and open firmware notes from the vendor", notes: "Modular design; the chip is reachable with the mainboard out and the vendor documents the layout." },
+    Device { vendor: "Valve", family: "Steam Deck OLED", kind: "Handheld", years: "2023-2024", layout: Layout::AmdSingle, sizes_mb: &[16], package: "WSON-8", voltage: "1.8 V", recovery: "SteamOS recovery image on a USB-C stick", notes: "Same AMD platform family as the LCD model; low-voltage part under a shield." },
+    Device { vendor: "Lenovo", family: "Legion Go", kind: "Handheld", years: "2023-2024", layout: Layout::AmdSingle, sizes_mb: &[16, 32], package: "WSON-8", voltage: "1.8 V", recovery: "Vendor recovery tool", notes: "AMD handheld; keep a full backup because the firmware is signed." },
+    Device { vendor: "ASUS", family: "ROG Ally X", kind: "Handheld", years: "2024", layout: Layout::AmdSingle, sizes_mb: &[16], package: "WSON-8", voltage: "1.8 V", recovery: "Vendor cloud recovery or USB image", notes: "AMD handheld; the chip is under a shield on the mainboard." },
+    Device { vendor: "HP", family: "OMEN laptops", kind: "Laptop", years: "2016-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Emergency recovery from a stick", notes: "Gaming line with large images; the embedded controller is usually a second chip." },
+    Device { vendor: "ASUS", family: "TUF Gaming", kind: "Laptop / desktop board", years: "2016-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8 / SOIC-8", voltage: "3.3 V", recovery: "USB flashback on boards that have it", notes: "AMD variants use a single BIOS region; Intel variants keep the descriptor layout." },
+    Device { vendor: "Dell", family: "Inspiron", kind: "Laptop", years: "2013-2024", layout: Layout::IntelDescriptor, sizes_mb: &[8, 16], package: "SOIC-8 / WSON-8", voltage: "3.3 V", recovery: "Key combination recovery from a stick", notes: "Consumer line; service tag and asset data stay in the settings store." },
+    Device { vendor: "Acer", family: "Chromebook", kind: "Laptop", years: "2016-2024", layout: Layout::Embedded, sizes_mb: &[8, 16], package: "WSON-8", voltage: "1.8 V", recovery: "ChromeOS recovery media made with the vendor tool", notes: "Coreboot with a depthcharge payload; write protection must be released before a software write." },
+    Device { vendor: "Microsoft", family: "Surface Laptop Studio", kind: "Laptop", years: "2021-2024", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "1.8 V", recovery: "Vendor recovery image on a USB stick", notes: "Soldered low-voltage chip under the display assembly." },
+    Device { vendor: "GL.iNet", family: "Travel routers (OpenWrt)", kind: "Router / appliance", years: "2017-2024", layout: Layout::Embedded, sizes_mb: &[16, 32], package: "SOIC-8", voltage: "3.3 V", recovery: "U-Boot web recovery or TFTP", notes: "OpenWrt devices with a single SPI chip; the vendor and community publish flash layouts." },
+    Device { vendor: "MikroTik", family: "RouterBOARD", kind: "Router / appliance", years: "2012-2024", layout: Layout::Embedded, sizes_mb: &[16, 32], package: "SOIC-8", voltage: "3.3 V", recovery: "Netinstall over Ethernet", notes: "RouterOS appliances; keep the licence and identity data in mind before swapping an image." },
+    Device { vendor: "Synology", family: "DiskStation NAS", kind: "NAS", years: "2013-2024", layout: Layout::Embedded, sizes_mb: &[8, 16], package: "SOIC-8", voltage: "3.3 V", recovery: "Vendor assistant tool over the network", notes: "The firmware chip is separate from the disks; back it up before any update experiment." },
+    Device { vendor: "Pine64", family: "PineBook / RockPro64", kind: "Laptop / board", years: "2016-2024", layout: Layout::Embedded, sizes_mb: &[4, 8, 16], package: "SOIC-8 / WSON-8", voltage: "3.3 V / 1.8 V", recovery: "SD-card boot and documented reflash procedure", notes: "Open ARM boards; the firmware is often U-Boot plus a small bootloader area." },
+    Device { vendor: "Orange Pi", family: "Single-board computers", kind: "Board", years: "2015-2024", layout: Layout::Embedded, sizes_mb: &[4, 8, 16], package: "SOIC-8 / WSON-8", voltage: "3.3 V / 1.8 V", recovery: "SD-card boot and vendor images", notes: "ARM boards with U-Boot; the same board name can ship with different flash chips." },
 ];
+
+/// The companies that actually write PC firmware, and how to tell them apart.
+pub struct BiosMaker {
+    pub name: &'static str,
+    pub company: &'static str,
+    pub era: &'static str,
+    pub layout: &'static str,
+    pub identify: &'static str,
+    pub notes: &'static str,
+}
+
+pub const BIOS_MAKERS: &[BiosMaker] = &[
+    BiosMaker {
+        name: "AMI Aptio",
+        company: "American Megatrends (AMI)",
+        era: "2008-now",
+        layout: "UEFI volumes, usually inside an Intel descriptor",
+        identify: "Aptio, AMITSE and American Megatrends strings; many compressed volumes",
+        notes: "The most common PC firmware. Settings live in the NVRAM store inside the BIOS region; updates are often .cap or .rom files.",
+    },
+    BiosMaker {
+        name: "AMI legacy (AMIBIOS)",
+        company: "American Megatrends (AMI)",
+        era: "1990s-2010s",
+        layout: "One compressed blob with a boot block near the end",
+        identify: "AMIBIOS and American Megatrends strings; no UEFI volumes",
+        notes: "Older images often have a 64 KB or 128 KB boot block at the top of the chip. Keep it intact when swapping the main block.",
+    },
+    BiosMaker {
+        name: "Insyde H2O",
+        company: "Insyde Software",
+        era: "2005-now",
+        layout: "UEFI volumes, Intel descriptor on Intel machines",
+        identify: "InsydeH2O and H2O Setup strings; DXE and PEI volumes",
+        notes: "Common on Acer, HP consumer, Lenovo consumer and many tablets. Update packages are often .fd or a vendor .exe.",
+    },
+    BiosMaker {
+        name: "Phoenix SecureCore",
+        company: "Phoenix Technologies",
+        era: "2005-now",
+        layout: "UEFI volumes, Intel descriptor on Intel machines",
+        identify: "SecureCore, Phoenix Technologies and Phoenix SCT strings",
+        notes: "Used by Dell, Fujitsu and several OEMs. Some images keep a legacy compatibility block beside the UEFI body.",
+    },
+    BiosMaker {
+        name: "Award / Phoenix Award",
+        company: "Award Software (later Phoenix)",
+        era: "1990s-2010s",
+        layout: "One compressed blob plus a boot block",
+        identify: "Award Modular BIOS and Award Software strings",
+        notes: "Very common on older desktops. The boot block at the top is what makes a failed flash recoverable from a floppy or stick.",
+    },
+    BiosMaker {
+        name: "Byosoft",
+        company: "Byosoft",
+        era: "2010-now",
+        layout: "UEFI volumes",
+        identify: "Byosoft strings and module names",
+        notes: "Mostly seen on Chinese-brand laptops and small boards. Treat the update package format as vendor-specific.",
+    },
+    BiosMaker {
+        name: "Coreboot",
+        company: "Coreboot project (open source)",
+        era: "2000-now",
+        layout: "CBFS container, sometimes with a UEFI payload",
+        identify: "coreboot and depthcharge strings; CBFS headers",
+        notes: "Open firmware used by Chromebooks, System76, Purism and some servers. It is the easiest family to inspect because the source is public.",
+    },
+    BiosMaker {
+        name: "Apple EFI",
+        company: "Apple",
+        era: "2006-now",
+        layout: "Apple EFI container, Intel Macs use descriptor regions",
+        identify: "Apple Inc, MacBook and iMac strings",
+        notes: "Identity and lock state live in dedicated EFI variables. Keep an untouched backup; Apple firmware checks its own signatures.",
+    },
+    BiosMaker {
+        name: "Microsoft UEFI",
+        company: "Microsoft",
+        era: "2012-now",
+        layout: "UEFI volumes inside an Intel descriptor",
+        identify: "Microsoft Corporation strings; Surface module names",
+        notes: "Seen on Surface devices. The chip is often a low-voltage soldered part, so use the correct adapter.",
+    },
+    BiosMaker {
+        name: "EDK II",
+        company: "TianoCore community",
+        era: "2007-now",
+        layout: "UEFI volumes",
+        identify: "EDK II strings and standard TianoCore module names",
+        notes: "The open reference implementation that many vendors build on. A pure EDK II image is the easiest UEFI to learn from.",
+    },
+    BiosMaker {
+        name: "U-Boot",
+        company: "Das U-Boot project (open source)",
+        era: "2000-now",
+        layout: "Single blob, often on embedded boards",
+        identify: "U-Boot strings and version banner",
+        notes: "Common on ARM boards, routers and appliances. Usually no UEFI volumes and no Intel descriptor.",
+    },
+];
+
+pub fn bios_makers(query: &str) -> Vec<&'static BiosMaker> {
+    let q = query.trim().to_lowercase();
+    BIOS_MAKERS
+        .iter()
+        .filter(|m| {
+            q.is_empty()
+                || m.name.to_lowercase().contains(&q)
+                || m.company.to_lowercase().contains(&q)
+                || m.layout.to_lowercase().contains(&q)
+                || m.identify.to_lowercase().contains(&q)
+                || m.notes.to_lowercase().contains(&q)
+        })
+        .collect()
+}
 
 pub fn vendors_present() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = Vec::new();
@@ -189,6 +324,17 @@ mod tests {
             assert!(!d.sizes_mb.is_empty());
             assert!(VENDORS.contains(&d.vendor), "unlisted vendor {}", d.vendor);
         }
+    }
+
+    #[test]
+    fn bios_maker_reference_is_well_formed() {
+        assert!(BIOS_MAKERS.len() >= 8);
+        for m in BIOS_MAKERS {
+            assert!(!m.name.is_empty());
+            assert!(!m.identify.is_empty());
+        }
+        assert!(!bios_makers("insyde").is_empty());
+        assert!(bios_makers("zzzz").is_empty());
     }
 
     #[test]

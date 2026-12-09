@@ -16,6 +16,8 @@ pub enum Platform {
     UefiCapsule,
     LegacyAmi,
     AppleEfi,
+    Amd,
+    Coreboot,
     Empty,
     Unknown,
 }
@@ -28,6 +30,8 @@ impl Platform {
             Platform::UefiCapsule => "UEFI capsule",
             Platform::LegacyAmi => "Legacy AMI firmware",
             Platform::AppleEfi => "Apple EFI firmware",
+            Platform::Amd => "AMD firmware image",
+            Platform::Coreboot => "Coreboot firmware image",
             Platform::Empty => "Empty / erased chip",
             Platform::Unknown => "Unrecognised image",
         }
@@ -40,6 +44,8 @@ impl Platform {
             Platform::UefiCapsule => "Capsule",
             Platform::LegacyAmi => "Legacy AMI",
             Platform::AppleEfi => "Apple EFI",
+            Platform::Amd => "AMD",
+            Platform::Coreboot => "Coreboot",
             Platform::Empty => "Erased",
             Platform::Unknown => "Unknown",
         }
@@ -99,6 +105,9 @@ pub struct FfsFile {
     pub state: u8,
     pub checksum_ok: bool,
     pub name_hint: Option<String>,
+    /// True when the file was found inside a compressed section; its offset is
+    /// then relative to the expanded data, not to the file on disk.
+    pub compressed: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +118,22 @@ pub struct FirmwareVolume {
     pub checksum_ok: bool,
     pub files: Vec<FfsFile>,
     pub depth: u8,
+    /// True when the volume was found inside a compressed section.
+    pub compressed: bool,
+}
+
+/// One Intel microcode update patch found in an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Microcode {
+    pub revision: u32,
+    pub date: u32,
+    pub signature: u32,
+}
+
+impl Microcode {
+    pub fn date_text(&self) -> String {
+        format!("{:08X}", self.date)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +144,12 @@ pub struct FirmwareImage {
     pub vendor: Option<String>,
     pub family: Option<String>,
     pub version: Option<String>,
+    /// The company that wrote the firmware code itself (AMI, Insyde, Phoenix…).
+    pub bios_vendor: Option<String>,
+    /// Management Engine / TXE firmware version, when an Intel ME region exists.
+    pub me_version: Option<String>,
+    /// Intel microcode updates found in the image.
+    pub microcodes: Vec<Microcode>,
     pub descriptor: Option<Descriptor>,
     pub regions: Vec<Region>,
     pub volumes: Vec<FirmwareVolume>,
@@ -177,6 +208,11 @@ impl FirmwareImage {
                 parts.push(f.clone());
             }
         }
+        if let Some(b) = &self.bios_vendor {
+            if !parts.iter().any(|p| p == b) {
+                parts.push(b.clone());
+            }
+        }
         parts.push(self.platform.short().to_string());
         parts.join(" · ")
     }
@@ -228,48 +264,110 @@ pub fn analyze(path: &Path, data: Vec<u8>) -> FirmwareImage {
     }
 
     let descriptor = Descriptor::parse(&data, &mut warnings);
-    let (strings, vendor, family, version) = scan_strings(&data);
+    let scanned = scan_strings(&data);
+    let strings = scanned.strings;
+    let vendor = scanned.vendor;
+    let family = scanned.family;
+    let version = scanned.version;
+    let bios_vendor = scanned.bios_vendor;
 
     let capsule = detect_capsule(&data);
     let mut volumes = Vec::new();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     if let Some(d) = &descriptor {
-        for r in d.regions.iter().filter(|r| r.index == 1 || r.index == 6) {
+        for r in &d.regions {
             if r.size() > 0 {
                 ranges.push((r.start, r.end));
             }
         }
     }
-    if ranges.is_empty() {
-        if let Some((start, len)) = capsule {
-            ranges.push((start, (start + len).min(data.len())));
-        } else {
-            ranges.push((0, data.len()));
-        }
+    if let Some((start, len)) = capsule {
+        ranges.push((start, (start + len).min(data.len())));
     }
+    // Always scan the whole file as well. Images without a descriptor, vendor
+    // containers and multi-chip dumps hide firmware volumes outside the BIOS
+    // region, and the parser is strict enough that false positives are rare.
+    ranges.push((0, data.len()));
     for &(s, e) in &ranges {
         if s < e && s < data.len() {
             let end = e.min(data.len());
-            scan_volumes(&data, s, end, 0, &mut volumes, &mut warnings);
+            scan_volumes(&data, s, end, 0, &mut volumes, &mut warnings, false);
         }
     }
-    volumes.sort_by_key(|v| v.offset);
+    volumes.sort_by_key(|v| (v.offset, v.size, v.compressed));
+    volumes
+        .dedup_by(|a, b| a.offset == b.offset && a.size == b.size && a.compressed == b.compressed);
+
+    let amd = detect_amd(&data);
+    let coreboot = has_coreboot(bios_vendor.as_deref());
 
     let platform = if empty {
         Platform::Empty
     } else if descriptor.is_some() {
         Platform::IntelDescriptor
+    } else if bios_vendor.as_deref() == Some("Apple EFI") || vendor.as_deref() == Some("Apple") {
+        Platform::AppleEfi
     } else if !volumes.is_empty() {
         Platform::Uefi
     } else if capsule.is_some() {
         Platform::UefiCapsule
-    } else if vendor.as_deref() == Some("Apple") {
-        Platform::AppleEfi
-    } else if vendor.as_deref() == Some("AMI") {
+    } else if coreboot {
+        Platform::Coreboot
+    } else if amd.is_some() {
+        Platform::Amd
+    } else if bios_vendor
+        .as_deref()
+        .map(|b| b.starts_with("AMI"))
+        .unwrap_or(false)
+    {
         Platform::LegacyAmi
     } else {
         Platform::Unknown
     };
+
+    let me_version = descriptor
+        .as_ref()
+        .and_then(|d| d.regions.iter().find(|r| r.index == 2))
+        .and_then(|r| {
+            let start = r.start.min(data.len());
+            let end = r.end.min(data.len());
+            find_me_version(&data[start..end])
+        });
+    let microcodes = scan_microcodes(&data);
+
+    if let Some(b) = &bios_vendor {
+        notes.push(format!("Firmware code looks like {b}."));
+    }
+    if let Some(v) = &me_version {
+        notes.push(format!("Management Engine / TXE firmware version: {v}."));
+    }
+    if !microcodes.is_empty() {
+        let latest = microcodes
+            .iter()
+            .map(|m| m.date)
+            .max()
+            .map(|d| format!("{d:08X}"))
+            .unwrap_or_default();
+        notes.push(format!(
+            "{} Intel microcode update(s) found; newest dated {latest}.",
+            microcodes.len()
+        ));
+    }
+    if let Some(reason) = &amd {
+        notes.push(format!("AMD firmware structure detected ({reason})."));
+    }
+    if coreboot {
+        notes.push(
+            "Coreboot markers found. Coreboot images use a CBFS container rather than UEFI volumes."
+                .to_string(),
+        );
+    }
+    let expanded = volumes.iter().filter(|v| v.compressed).count();
+    if expanded > 0 {
+        notes.push(format!(
+            "{expanded} firmware volume(s) were found inside compressed sections and expanded in memory."
+        ));
+    }
 
     if descriptor.is_none() && platform != Platform::Unknown && !empty {
         notes.push(
@@ -310,6 +408,9 @@ pub fn analyze(path: &Path, data: Vec<u8>) -> FirmwareImage {
         vendor,
         family,
         version,
+        bios_vendor,
+        me_version,
+        microcodes,
         descriptor,
         regions: Vec::new(),
         volumes,
@@ -526,8 +627,9 @@ fn scan_volumes(
     depth: u8,
     out: &mut Vec<FirmwareVolume>,
     warnings: &mut Vec<String>,
+    compressed: bool,
 ) {
-    if depth > 4 || start >= end || end > data.len() {
+    if depth > 6 || start >= end || end > data.len() {
         return;
     }
     let mut pos = start;
@@ -597,11 +699,31 @@ fn scan_volumes(
                 state,
                 checksum_ok,
                 name_hint,
+                compressed,
             });
             // Recurse into nested firmware volume images.
             if ftype == 0x0B {
-                scan_volumes(data, fpos + hdr_len, fpos + fsize, depth + 1, out, warnings);
+                scan_volumes(
+                    data,
+                    fpos + hdr_len,
+                    fpos + fsize,
+                    depth + 1,
+                    out,
+                    warnings,
+                    compressed,
+                );
             }
+            // Look inside the sections too: raw volume images and compressed
+            // sections hide most of a real AMI/Insyde/Phoenix BIOS.
+            scan_sections(
+                data,
+                fpos + hdr_len,
+                fpos + fsize,
+                compressed,
+                depth + 1,
+                out,
+                warnings,
+            );
             let next = (fpos + fsize + 7) & !7;
             if next <= fpos {
                 break;
@@ -616,6 +738,7 @@ fn scan_volumes(
             checksum_ok,
             files,
             depth,
+            compressed,
         });
         pos += fv_len;
         pos = (pos + 7) & !7;
@@ -633,6 +756,388 @@ fn fv_checksum_ok(data: &[u8], pos: usize, header_size: usize) -> bool {
         i += 2;
     }
     sum == 0
+}
+
+// ---------------------------------------------------------------------------
+// FFS sections: nested volume images, raw sections and compressed data
+// ---------------------------------------------------------------------------
+
+const EFI_SECTION_COMPRESSION: u8 = 0x01;
+const EFI_SECTION_GUID_DEFINED: u8 = 0x02;
+const EFI_SECTION_FIRMWARE_VOLUME_IMAGE: u8 = 0x17;
+const EFI_SECTION_RAW: u8 = 0x19;
+
+/// Walk the section stream of one FFS file. Compressed sections are expanded
+/// when the format is one this app can decode, so files hidden inside a real
+/// BIOS are still listed.
+fn scan_sections(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    compressed: bool,
+    depth: u8,
+    out: &mut Vec<FirmwareVolume>,
+    warnings: &mut Vec<String>,
+) {
+    if depth > 8 || start >= end || end > data.len() {
+        return;
+    }
+    let mut pos = start;
+    while pos + 4 <= end {
+        let size = u24(data, pos) as usize;
+        let stype = data[pos + 3];
+        if size < 4 || pos + size > end || pos + size > data.len() {
+            break;
+        }
+        match stype {
+            EFI_SECTION_COMPRESSION => {
+                if size >= 8 {
+                    let expanded_len = u24(data, pos + 4) as usize;
+                    let ctype = data[pos + 7];
+                    match ctype {
+                        0 => scan_sections(
+                            data,
+                            pos + 8,
+                            pos + size,
+                            compressed,
+                            depth + 1,
+                            out,
+                            warnings,
+                        ),
+                        2 => match lzma_expand(&data[pos + 8..pos + size], expanded_len) {
+                            Some(expanded) => scan_volumes(
+                                &expanded,
+                                0,
+                                expanded.len(),
+                                depth + 1,
+                                out,
+                                warnings,
+                                true,
+                            ),
+                            None => warnings.push(format!(
+                                "A compressed section at 0x{pos:X} could not be opened."
+                            )),
+                        },
+                        other => warnings.push(format!(
+                            "A section at 0x{pos:X} uses compression type {other}, which this app does not open yet."
+                        )),
+                    }
+                }
+            }
+            EFI_SECTION_GUID_DEFINED => {
+                if size >= 8 {
+                    let header = rd_u16(data, pos + 4).unwrap_or(0) as usize;
+                    if header >= 4 && header < size {
+                        scan_sections(
+                            data,
+                            pos + header,
+                            pos + size,
+                            compressed,
+                            depth + 1,
+                            out,
+                            warnings,
+                        );
+                    }
+                }
+            }
+            EFI_SECTION_FIRMWARE_VOLUME_IMAGE | EFI_SECTION_RAW => {
+                scan_volumes(
+                    data,
+                    pos + 4,
+                    pos + size,
+                    depth + 1,
+                    out,
+                    warnings,
+                    compressed,
+                );
+            }
+            _ => {}
+        }
+        let next = (pos + size + 3) & !3;
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LZMA decoder (the compression used by AMI, Insyde and Phoenix volumes)
+// ---------------------------------------------------------------------------
+
+const LZMA_NUM_STATES: usize = 12;
+const LZMA_POS_BITS_MAX: usize = 4;
+const LZMA_LEN_TO_POS_STATES: usize = 4;
+const LZMA_END_POS_MODEL_INDEX: usize = 14;
+const LZMA_FULL_DISTANCES: usize = 1 << (LZMA_END_POS_MODEL_INDEX >> 1);
+const LZMA_ALIGN_BITS: u32 = 4;
+const LZMA_MATCH_MIN_LEN: u32 = 2;
+const LZMA_MAX_OUTPUT: usize = 64 * 1024 * 1024;
+
+/// Expand a UEFI LZMA section: 5 property bytes, 8 bytes of uncompressed size
+/// (little-endian), then the raw LZMA stream.
+fn lzma_expand(payload: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if payload.len() < 14 || expected == 0 || expected > LZMA_MAX_OUTPUT {
+        return None;
+    }
+    let props = payload[0];
+    let declared = u64::from_le_bytes(payload[1..9].try_into().ok()?);
+    let size = if declared as usize == expected {
+        expected
+    } else if declared > 0 && declared as usize <= LZMA_MAX_OUTPUT {
+        declared as usize
+    } else {
+        expected
+    };
+    lzma_decode(props, size, &payload[9..])
+}
+
+struct RangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> RangeDecoder<'a> {
+    fn new(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 5 || data[0] != 0 {
+            return None;
+        }
+        Some(Self {
+            data,
+            pos: 5,
+            range: 0xFFFF_FFFF,
+            code: u32::from_be_bytes([data[1], data[2], data[3], data[4]]),
+        })
+    }
+
+    fn normalize(&mut self) {
+        if self.range < 0x0100_0000 {
+            self.range <<= 8;
+            let b = self.data.get(self.pos).copied().unwrap_or(0);
+            self.pos += 1;
+            self.code = (self.code << 8) | b as u32;
+        }
+    }
+
+    fn bit(&mut self, prob: &mut u16) -> u32 {
+        let bound = (self.range >> 11) * (*prob as u32);
+        let bit;
+        if self.code < bound {
+            self.range = bound;
+            *prob += (2048 - *prob) >> 5;
+            bit = 0;
+        } else {
+            self.range -= bound;
+            self.code -= bound;
+            *prob -= *prob >> 5;
+            bit = 1;
+        }
+        self.normalize();
+        bit
+    }
+
+    fn direct_bits(&mut self, count: u32) -> u32 {
+        let mut result = 0;
+        for _ in 0..count {
+            self.range >>= 1;
+            let mut bit = 0;
+            if self.code >= self.range {
+                self.code -= self.range;
+                bit = 1;
+            }
+            result = (result << 1) | bit;
+            self.normalize();
+        }
+        result
+    }
+}
+
+fn bit_tree(probs: &mut [u16], bits: u32, rc: &mut RangeDecoder<'_>) -> u32 {
+    let mut m = 1usize;
+    for _ in 0..bits {
+        m = (m << 1) | rc.bit(&mut probs[m]) as usize;
+    }
+    (m - (1 << bits)) as u32
+}
+
+fn reverse_bit_tree(probs: &mut [u16], offset: usize, bits: u32, rc: &mut RangeDecoder<'_>) -> u32 {
+    let mut m = 1usize;
+    let mut symbol = 0u32;
+    for i in 0..bits {
+        let bit = rc.bit(&mut probs[offset + m]);
+        m = (m << 1) | bit as usize;
+        symbol |= bit << i;
+    }
+    symbol
+}
+
+struct LenDecoder {
+    choice: u16,
+    choice2: u16,
+    low: [[u16; 8]; 16],
+    mid: [[u16; 8]; 16],
+    high: [u16; 256],
+}
+
+impl LenDecoder {
+    fn new() -> Self {
+        Self {
+            choice: 0x400,
+            choice2: 0x400,
+            low: [[0x400; 8]; 16],
+            mid: [[0x400; 8]; 16],
+            high: [0x400; 256],
+        }
+    }
+
+    fn decode(&mut self, pos_state: usize, rc: &mut RangeDecoder<'_>) -> u32 {
+        if rc.bit(&mut self.choice) == 0 {
+            bit_tree(&mut self.low[pos_state], 3, rc)
+        } else if rc.bit(&mut self.choice2) == 0 {
+            8 + bit_tree(&mut self.mid[pos_state], 3, rc)
+        } else {
+            16 + bit_tree(&mut self.high, 8, rc)
+        }
+    }
+}
+
+fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
+    let props = props as u32;
+    if props >= 9 * 5 * 5 || out_size > LZMA_MAX_OUTPUT {
+        return None;
+    }
+    let lc = (props % 9) as usize;
+    let rest = props / 9;
+    let lp = (rest % 5) as usize;
+    let pb = (rest / 5) as usize;
+    let pos_states = 1usize << pb;
+    let literal_states = 0x300usize << (lc + lp);
+
+    let mut rc = RangeDecoder::new(data)?;
+    let mut out: Vec<u8> = Vec::with_capacity(out_size.min(4 * 1024 * 1024));
+    let mut state = 0usize;
+    let mut reps = [0u32; 4];
+    let mut is_match = [0x400u16; LZMA_NUM_STATES * (1 << LZMA_POS_BITS_MAX)];
+    let mut is_rep = [0x400u16; LZMA_NUM_STATES];
+    let mut is_rep_g0 = [0x400u16; LZMA_NUM_STATES];
+    let mut is_rep_g1 = [0x400u16; LZMA_NUM_STATES];
+    let mut is_rep_g2 = [0x400u16; LZMA_NUM_STATES];
+    let mut is_rep0_long = [0x400u16; LZMA_NUM_STATES * (1 << LZMA_POS_BITS_MAX)];
+    let mut pos_slot: [[u16; 64]; LZMA_LEN_TO_POS_STATES] =
+        [[0x400u16; 64]; LZMA_LEN_TO_POS_STATES];
+    let mut pos_decoders = [0x400u16; LZMA_FULL_DISTANCES - LZMA_END_POS_MODEL_INDEX];
+    let mut align = [0x400u16; 1 << LZMA_ALIGN_BITS];
+    let mut len_decoder = LenDecoder::new();
+    let mut rep_len_decoder = LenDecoder::new();
+    let mut literal = vec![0x400u16; literal_states];
+    let pos_mask = pos_states - 1;
+
+    while out.len() < out_size {
+        let pos_state = out.len() & pos_mask;
+        if rc.bit(&mut is_match[state * (1 << LZMA_POS_BITS_MAX) + pos_state]) == 0 {
+            // Literal byte.
+            let prev = out.last().copied().unwrap_or(0) as usize;
+            let lit_state = ((out.len() & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc));
+            let base = 0x300 * lit_state;
+            let mut symbol = 1usize;
+            if state >= 7 {
+                let mut match_byte =
+                    *out.get(out.len().checked_sub(reps[0] as usize + 1)?)? as usize;
+                loop {
+                    let match_bit = (match_byte >> 7) & 1;
+                    match_byte <<= 1;
+                    let bit = rc.bit(&mut literal[base + ((1 + match_bit) << 8) + symbol]) as usize;
+                    symbol = (symbol << 1) | bit;
+                    if match_bit != bit || symbol >= 0x100 {
+                        break;
+                    }
+                }
+            }
+            while symbol < 0x100 {
+                symbol = (symbol << 1) | rc.bit(&mut literal[base + symbol]) as usize;
+            }
+            out.push((symbol & 0xFF) as u8);
+            state = if state < 4 {
+                0
+            } else if state < 10 {
+                state - 3
+            } else {
+                state - 6
+            };
+            continue;
+        }
+
+        let len;
+        if rc.bit(&mut is_rep[state]) == 0 {
+            // A normal match: length, then distance.
+            len = len_decoder.decode(pos_state, &mut rc) + LZMA_MATCH_MIN_LEN;
+            state = if state < 7 { 7 } else { 10 };
+            let len_state = (len as usize).min(LZMA_LEN_TO_POS_STATES - 1);
+            let slot = bit_tree(&mut pos_slot[len_state], 6, &mut rc);
+            let dist = if slot < 4 {
+                slot
+            } else {
+                let direct = (slot >> 1) - 1;
+                let mut dist = (2 | (slot & 1)) << direct;
+                if (slot as usize) < LZMA_END_POS_MODEL_INDEX {
+                    dist += reverse_bit_tree(
+                        &mut pos_decoders,
+                        (dist - slot) as usize,
+                        direct,
+                        &mut rc,
+                    );
+                } else {
+                    dist += rc.direct_bits(direct - LZMA_ALIGN_BITS) << LZMA_ALIGN_BITS;
+                    dist += reverse_bit_tree(&mut align, 0, LZMA_ALIGN_BITS, &mut rc);
+                }
+                dist
+            };
+            reps[3] = reps[2];
+            reps[2] = reps[1];
+            reps[1] = reps[0];
+            reps[0] = dist;
+        } else {
+            if rc.bit(&mut is_rep_g0[state]) == 0 {
+                if rc.bit(&mut is_rep0_long[state * (1 << LZMA_POS_BITS_MAX) + pos_state]) == 0 {
+                    // Short repeat: copy the byte at the last distance.
+                    state = if state < 7 { 9 } else { 11 };
+                    let byte = *out.get(out.len().checked_sub(reps[0] as usize + 1)?)?;
+                    out.push(byte);
+                    continue;
+                }
+            } else {
+                let dist;
+                if rc.bit(&mut is_rep_g1[state]) == 0 {
+                    dist = reps[1];
+                } else if rc.bit(&mut is_rep_g2[state]) == 0 {
+                    dist = reps[2];
+                } else {
+                    dist = reps[3];
+                    reps[3] = reps[2];
+                }
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                reps[0] = dist;
+            }
+            len = rep_len_decoder.decode(pos_state, &mut rc) + LZMA_MATCH_MIN_LEN;
+            state = if state < 7 { 8 } else { 11 };
+        }
+
+        let dist = reps[0] as usize + 1;
+        if dist > out.len() {
+            return None;
+        }
+        for _ in 0..len {
+            let byte = out[out.len() - dist];
+            out.push(byte);
+            if out.len() >= out_size {
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
 pub fn ffs_type_name(t: u8) -> &'static str {
@@ -796,18 +1301,45 @@ const FAMILY_SIGS: &[(&str, &[&str])] = &[
     ("AORUS", &["aorus"]),
 ];
 
-fn scan_strings(
-    data: &[u8],
-) -> (
-    Vec<FoundString>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
+const BIOS_SIGS: &[(&str, &[&str])] = &[
+    ("AMI Aptio", &["aptio", "ami aptio"]),
+    (
+        "AMI",
+        &["american megatrends", "amibios", "ami bios", "ami "],
+    ),
+    ("Insyde H2O", &["insydeh2o", "insyde h2o", "h2o setup"]),
+    ("Insyde", &["insyde"]),
+    ("Phoenix SecureCore", &["securecore", "phoenix securecore"]),
+    (
+        "Phoenix",
+        &["phoenix technologies", "phoenixbios", "phoenix bios"],
+    ),
+    (
+        "Award",
+        &["award modular bios", "award software", "award bios"],
+    ),
+    ("Byosoft", &["byosoft"]),
+    ("coreboot", &["coreboot", "depthcharge"]),
+    ("Apple EFI", &["apple inc", "apple computer"]),
+    ("Microsoft UEFI", &["microsoft corporation"]),
+    ("U-Boot", &["u-boot", "u_boot"]),
+    ("EDK II", &["edk ii", "edk2"]),
+];
+
+struct StringScan {
+    strings: Vec<FoundString>,
+    vendor: Option<String>,
+    family: Option<String>,
+    version: Option<String>,
+    bios_vendor: Option<String>,
+}
+
+fn scan_strings(data: &[u8]) -> StringScan {
     let mut strings: Vec<FoundString> = Vec::new();
     let mut start: Option<usize> = None;
     let mut vendor_scores: Vec<(&str, i32)> = Vec::new();
     let mut family_scores: Vec<(&str, i32)> = Vec::new();
+    let mut bios_scores: Vec<(&str, i32)> = Vec::new();
     let mut version_candidates: Vec<(i32, String)> = Vec::new();
 
     let mut finish = |run: &[u8], start: usize| {
@@ -840,6 +1372,18 @@ fn scan_strings(
                 }
             }
         }
+        for (idx, (name, sigs)) in BIOS_SIGS.iter().enumerate() {
+            if sigs.iter().any(|s| low.contains(s)) {
+                // Earlier entries are more specific (Aptio before AMI, H2O
+                // before Insyde), so they get a small head start.
+                let base = (BIOS_SIGS.len() - idx) as i32;
+                let entry = bios_scores.iter_mut().find(|(n, _)| *n == *name);
+                match entry {
+                    Some((_, score)) => *score += base,
+                    None => bios_scores.push((name, base)),
+                }
+            }
+        }
         if text.len() <= 64 {
             if let Some(score) = version_score(&text) {
                 version_candidates.push((score, text));
@@ -862,14 +1406,16 @@ fn scan_strings(
 
     vendor_scores.sort_by_key(|(_, s)| -s);
     family_scores.sort_by_key(|(_, s)| -s);
+    bios_scores.sort_by_key(|(_, s)| -s);
     version_candidates.sort_by_key(|(s, _)| -s);
 
-    (
+    StringScan {
         strings,
-        vendor_scores.first().map(|(n, _)| n.to_string()),
-        family_scores.first().map(|(n, _)| n.to_string()),
-        version_candidates.first().map(|(_, t)| t.clone()),
-    )
+        vendor: vendor_scores.first().map(|(n, _)| n.to_string()),
+        family: family_scores.first().map(|(n, _)| n.to_string()),
+        version: version_candidates.first().map(|(_, t)| t.clone()),
+        bios_vendor: bios_scores.first().map(|(n, _)| n.to_string()),
+    }
 }
 
 fn version_score(text: &str) -> Option<i32> {
@@ -905,6 +1451,115 @@ fn version_score(text: &str) -> Option<i32> {
     } else {
         None
     }
+}
+
+fn has_coreboot(bios_vendor: Option<&str>) -> bool {
+    matches!(bios_vendor, Some("coreboot"))
+}
+
+/// AMD images have no Intel descriptor. Their directories use a few stable
+/// signatures, which is enough to name the layout without guessing regions.
+fn detect_amd(data: &[u8]) -> Option<String> {
+    let head = &data[..data.len().min(0x10_0000)];
+    if head.windows(4).any(|w| w == b"$PSP") {
+        return Some("PSP directory found".to_string());
+    }
+    if head.windows(4).any(|w| w == b"AMDF") {
+        return Some("AMD firmware header found".to_string());
+    }
+    if head.windows(5).any(|w| w == b"AGESA") {
+        return Some("AGESA code found".to_string());
+    }
+    None
+}
+
+/// Management Engine / TXE version, read next to the `$MAN` / `$MN2` header.
+fn find_me_version(region: &[u8]) -> Option<String> {
+    for magic in [&b"$MAN"[..], &b"$MN2"[..]] {
+        if let Some(pos) = region.windows(4).position(|w| w == magic) {
+            let end = (pos + 0x200).min(region.len());
+            if let Some(v) = version_in(&region[pos..end]) {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn version_in(data: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while i < data.len() {
+        if data[i].is_ascii_digit() {
+            let start = i;
+            let mut dots = 0;
+            let mut j = i;
+            while j < data.len() && (data[j].is_ascii_digit() || data[j] == b'.') {
+                if data[j] == b'.' {
+                    dots += 1;
+                }
+                j += 1;
+            }
+            if let Ok(text) = std::str::from_utf8(&data[start..j]) {
+                if dots == 3
+                    && text.len() >= 8
+                    && text.len() <= 24
+                    && !text.starts_with('.')
+                    && !text.ends_with('.')
+                {
+                    return Some(text.to_string());
+                }
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Intel microcode updates: a 48-byte header whose first word is 1, a loader
+/// revision of 1, a data size in whole kilobytes and a header checksum of zero.
+fn scan_microcodes(data: &[u8]) -> Vec<Microcode> {
+    let mut found: Vec<Microcode> = Vec::new();
+    let mut i = 0;
+    while i + 48 <= data.len() {
+        if rd_u32(data, i) == Some(1) {
+            let revision = rd_u32(data, i + 4).unwrap_or(0);
+            let date = rd_u32(data, i + 8).unwrap_or(0);
+            let signature = rd_u32(data, i + 12).unwrap_or(0);
+            let loader = rd_u32(data, i + 20).unwrap_or(0);
+            let size = rd_u32(data, i + 28).unwrap_or(0) as usize;
+            if loader == 1
+                && revision > 0
+                && signature != 0
+                && size >= 1024
+                && size <= 0x10000
+                && size % 1024 == 0
+                && i + 48 + size <= data.len()
+            {
+                let total = 48 + size;
+                let sum = (0..total / 4).fold(0u32, |a, k| {
+                    a.wrapping_add(rd_u32(data, i + k * 4).unwrap_or(0))
+                });
+                if sum == 0 {
+                    if !found
+                        .iter()
+                        .any(|m| m.revision == revision && m.signature == signature)
+                    {
+                        found.push(Microcode {
+                            revision,
+                            date,
+                            signature,
+                        });
+                    }
+                    i += total;
+                    continue;
+                }
+            }
+        }
+        i += 4;
+    }
+    found
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,7 +1871,7 @@ mod tests {
         data[0x2000..0x3000].copy_from_slice(&fv);
         let mut out = Vec::new();
         let mut warnings = Vec::new();
-        scan_volumes(&data, 0x1000, data.len(), 0, &mut out, &mut warnings);
+        scan_volumes(&data, 0x1000, data.len(), 0, &mut out, &mut warnings, false);
         assert_eq!(out.len(), 1, "one volume");
         assert_eq!(out[0].files.len(), 1, "one file");
         assert_eq!(out[0].files[0].type_name, "DXE driver");
@@ -1253,5 +1908,110 @@ mod tests {
     fn human_sizes() {
         assert_eq!(format_size(1024), "1.0 KB");
         assert_eq!(format_size(8 * 1024 * 1024), "8.0 MB");
+    }
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        (0..clean.len() / 2)
+            .map(|i| u8::from_str_radix(&clean[i * 2..i * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn lzma_stream_expands() {
+        let plain = b"BCF compressed volume test. ".repeat(12);
+        let compressed = from_hex(
+            "002110c4e2872d684dd7b3100c96aa076c01752ab2841e410435b05eb5f447af7a2144e658fffffca04000",
+        );
+        let out = lzma_decode(0x5D, plain.len(), &compressed).expect("lzma");
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn compressed_section_reveals_hidden_volume() {
+        let compressed = from_hex(
+            "00006e1a4c203f4b64f579da1eb5edf61e910fb97318bfcacf5310582599e736aa4359727dd070c7e9de38ed36fb929081fc8492b24fbde0979fffe4b36000",
+        );
+        let decoded = lzma_decode(0x5D, 0x400, &compressed).expect("decode fv");
+        assert_eq!(decoded.len(), 0x400, "decoded length");
+        assert_eq!(&decoded[0x28..0x2C], b"_FVH", "volume signature at 0x28");
+        assert_eq!(u16::from_le_bytes([decoded[0x30], decoded[0x31]]), 0x48);
+        let payload_len = 9 + compressed.len();
+        let size = 4 + 4 + payload_len;
+        let mut section = Vec::new();
+        section.extend_from_slice(&(size as u32).to_le_bytes()[..3]);
+        section.push(EFI_SECTION_COMPRESSION);
+        section.extend_from_slice(&(0x400u32).to_le_bytes()[..3]);
+        section.push(2);
+        section.push(0x5D);
+        section.extend_from_slice(&(0x400u64).to_le_bytes());
+        section.extend_from_slice(&compressed);
+
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        scan_sections(
+            &section,
+            0,
+            section.len(),
+            false,
+            0,
+            &mut out,
+            &mut warnings,
+        );
+        assert_eq!(out.len(), 1, "warnings: {warnings:?}");
+        assert!(out[0].compressed);
+        assert_eq!(out[0].size, 0x400);
+    }
+
+    #[test]
+    fn microcode_updates_are_found() {
+        let mut data = vec![0xFFu8; 0x1000];
+        let at = 0x100;
+        put_u32(&mut data, at, 1);
+        put_u32(&mut data, at + 4, 0x1234);
+        put_u32(&mut data, at + 8, 0x2024_0101);
+        put_u32(&mut data, at + 12, 0xABCD_EF01);
+        put_u32(&mut data, at + 20, 1);
+        put_u32(&mut data, at + 28, 1024);
+        for k in 28..(48 + 1024) / 4 {
+            put_u32(&mut data, at + k * 4, 0x1122_3344);
+        }
+        put_u32(&mut data, at + 16, 0);
+        let sum = (0..(48 + 1024) / 4).fold(0u32, |a, k| {
+            a.wrapping_add(rd_u32(&data, at + k * 4).unwrap())
+        });
+        put_u32(&mut data, at + 16, 0u32.wrapping_sub(sum));
+        let sum_after = (0..(48 + 1024) / 4).fold(0u32, |a, k| {
+            a.wrapping_add(rd_u32(&data, at + k * 4).unwrap())
+        });
+        assert_eq!(sum_after, 0, "checksum");
+        let found = scan_microcodes(&data);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].revision, 0x1234);
+    }
+
+    #[test]
+    fn bios_vendor_is_recognised() {
+        assert_eq!(
+            scan_strings(b"xx Aptio Setup Utility xx")
+                .bios_vendor
+                .as_deref(),
+            Some("AMI Aptio")
+        );
+        assert_eq!(
+            scan_strings(b"xx InsydeH2O Setup xx")
+                .bios_vendor
+                .as_deref(),
+            Some("Insyde H2O")
+        );
+        assert!(scan_strings(b"nothing here").bios_vendor.is_none());
+    }
+
+    #[test]
+    fn amd_layout_is_recognised() {
+        let mut data = vec![0xFFu8; 0x1000];
+        data[0x200..0x204].copy_from_slice(b"$PSP");
+        let img = analyze(Path::new("amd.bin"), data);
+        assert_eq!(img.platform, Platform::Amd);
     }
 }

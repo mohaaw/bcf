@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/bcf-rs/bcf/main/assets/logo-dark.svg" width="220">
-    <img alt="BCF — BIOS Creator and Fixer" src="https://raw.githubusercontent.com/bcf-rs/bcf/main/assets/logo-light.svg" width="220">
-  </picture>
+  <img alt="BCF — BIOS Creator and Fixer" src="assets/bcf.svg" width="200">
 </p>
 
 <h1 align="center">BCF — BIOS Creator and Fixer</h1>
@@ -12,9 +9,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/bcf-rs/bcf/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/bcf-rs/bcf?label=Release&style=for-the-badge"></a>
-  <a href="https://github.com/bcf-rs/bcf/actions/workflows/ci.yml"><img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/bcf-rs/bcf/ci.yml?branch=main&style=for-the-badge"></a>
-  <a href="https://github.com/bcf-rs/bcf/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge"></a>
+  <a href="https://github.com/mohaaw/bcf/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mohaaw/bcf?label=Release&style=for-the-badge"></a>
+  <a href="https://github.com/mohaaw/bcf/actions/workflows/ci.yml"><img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/mohaaw/bcf/ci.yml?branch=main&style=for-the-badge"></a>
+  <a href="https://github.com/mohaaw/bcf/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge"></a>
   <a href="https://crates.io/crates/bcf"><img alt="crates.io" src="https://img.shields.io/crates/v/bcf?style=for-the-badge"></a>
 </p>
 
@@ -39,8 +36,8 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 |--------|-----|
 | Windows only | **Windows, macOS, Linux** (native GUI on all three) |
 | Opaque operations | **Plain-language explanations** for every finding |
-| Limited device support | **50 machine families** across 27 vendors |
-| No chip database | **50+ SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
+| Limited device support | **65 machine families** across 32 vendors |
+| No chip database | **58 SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
 | Licence keys / paid tiers | **Completely free, MIT licensed** — no keys, no telemetry, no accounts |
 | Single-purpose | **Unified toolkit**: inspect, extract, compare, repair, learn |
 
@@ -50,18 +47,18 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 
 ## 📥 Downloads
 
-### Latest Release: `v1.1.0` — The Interactive Edition
+### Latest Release: `v1.2.0` — The Any-BIOS Edition
 
-| Platform | Download | SHA-256 | Notes |
-|----------|----------|---------|-------|
-| **Windows 10/11** (x64) | [`bcf-1.1.0-windows-x64.zip`](https://github.com/bcf-rs/bcf/releases/download/v1.1.0/bcf-1.1.0-windows-x64.zip) | `SHA256SUMS.txt` | No installer — unzip and run `bcf.exe` |
-| **macOS 11+** (Universal) | [`bcf-1.1.0-macos-universal.zip`](https://github.com/bcf-rs/bcf/releases/download/v1.1.0/bcf-1.1.0-macos-universal.zip) | `SHA256SUMS.txt` | Intel + Apple Silicon; right-click → **Open** on first launch |
-| **Linux** (x86_64) | [`bcf-1.1.0-linux-x64.tar.gz`](https://github.com/bcf-rs/bcf/releases/download/v1.1.0/bcf-1.1.0-linux-x64.tar.gz) | `SHA256SUMS.txt` | Requires GL/X11/Wayland libs (see [Requirements](#-system-requirements)) |
+| Platform | One-click download | Also available | Notes |
+|----------|--------------------|----------------|-------|
+| **Windows 10/11** (x64) | 📦 [`bcf-1.2.0-windows-x64-setup.exe`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64-setup.exe) — installer, double-click to install | [`bcf-1.2.0-windows-x64.exe`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64.exe) (portable, double-click to run) · [`bcf-1.2.0-windows-x64.zip`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64.zip) | Per-user install (no admin), Start Menu + uninstall entry. Portable exe needs nothing at all. |
+| **macOS 11+** (Universal) | 💿 [`bcf-1.2.0-macos.dmg`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-macos.dmg) — disk image, double-click and drag to Applications | [`bcf-1.2.0-macos-universal.zip`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-macos-universal.zip) (contains `BCF.app`) | One universal binary: Intel + Apple Silicon. |
+| **Linux** (x86_64) | 🐧 [`bcf-1.2.0-linux-x64.AppImage`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-linux-x64.AppImage) — `chmod +x` once, then double-click | [`bcf-1.2.0-linux-x64.tar.gz`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-linux-x64.tar.gz) | AppImage bundles the X11/Wayland libraries; only a GPU/OpenGL driver is taken from the host. No install, no root. |
 
 > **Verify your download:** Check the `SHA256SUMS.txt` file attached to each release.
 > ```sh
 > sha256sum -c SHA256SUMS.txt  # Linux/macOS
-> Get-FileHash bcf-1.1.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
+> Get-FileHash bcf-1.2.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
 > ```
 
 ### ⚠️ Unsigned Builds — What to Expect
@@ -70,7 +67,7 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 |----|---------|------------|
 | **Windows** | "Windows protected your PC" | **More info → Run anyway** |
 | **macOS** | "Cannot be opened because the developer cannot be verified" | Right-click app → **Open** → **Open** again |
-| **Linux** | No warning (if dependencies met) | `./bcf` |
+| **Linux** | No warning | AppImage: `chmod +x bcf-*.AppImage` once, then double-click (or `./bcf-*.AppImage`) |
 
 These are standard OS protections for unsigned software. **Code signing certificates cost $100–$500/year** — this project is free and community-funded. The warnings disappear only with paid certificates. We document this openly so you're not surprised.
 
@@ -79,9 +76,11 @@ These are standard OS protections for unsigned software. **Code signing certific
 ## ✨ Features
 
 ### 🔍 Understand Any Firmware Image
-- **Format detection:** Raw dumps, Intel flash descriptors, UEFI capsules, firmware volumes, vendor update packages (`.exe`, `.cab`, `.cap`, `.zip`, `.bin`)
+- **Format detection:** Raw dumps, Intel flash descriptors, UEFI capsules, firmware volumes, AMD firmware directories, Apple EFI, coreboot, and vendor update packages (`.exe`, `.cab`, `.cap`, `.zip`, `.bin`)
+- **BIOS maker identification:** AMI Aptio, AMI legacy, Insyde H2O, Phoenix SecureCore, Award, Byosoft, coreboot, Apple EFI, Microsoft UEFI, EDK II and U-Boot
 - **Region mapping:** Descriptor, BIOS, ME/TXE, GbE, Platform Data, EC, and more — with **overlap and out-of-range warnings**
-- **UEFI volume parsing:** Files, GUIDs, checksums, compression types
+- **UEFI volume parsing:** Files, GUIDs, checksums, section types, and **LZMA-compressed sections expanded in memory** so hidden volumes and files are still listed
+- **Hidden update layers:** Management Engine / TXE firmware version and Intel microcode updates (revision, date, signature)
 - **String extraction:** Readable text with byte offsets (serials, versions, vendor strings)
 - **Checksums:** SHA-256, CRC32, Adler-32, plus firmware-volume checksums
 - **Smart matching:** Suggests machine families and flash chips by image size
@@ -115,9 +114,10 @@ These are standard OS protections for unsigned software. **Code signing certific
 | **Blank image / split dump** | Create empty image or split in half |
 
 ### 📚 Know Before You Flash (Built-in Reference)
-- **50 machine families** / 27 vendors: ThinkPad, Latitude, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, and more
-- **50+ SPI flash chips:** Capacity, voltage, package, JEDEC ID, erase geometry, page size, **programmer/adapter requirements**
-- **22 guide articles** + **37-term glossary**: Layouts, flashing, recovery, security, privacy, voltage safety, legal boundaries
+- **65 machine families** / 32 vendors: ThinkPad, Latitude, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
+- **58 SPI flash chips:** Capacity, voltage, package, JEDEC ID, erase geometry, page size, **programmer/adapter requirements**
+- **12 BIOS maker profiles:** How to recognise each firmware family, its layout, its update file and its recovery route
+- **27 guide articles** + **45-term glossary**: Layouts, flashing, recovery, security, privacy, voltage safety, legal boundaries
 - **JEDEC ID lookup** in-app
 
 ### ⚡ Modern UX
@@ -179,14 +179,29 @@ sudo pacman -S base-devel pkgconf libxcb libxkbcommon wayland libx11 libxi mesa
 
 ## 🚀 Installation
 
-### Option 1: Pre-built Binaries (Recommended)
+### Option 1: One-click downloads (Recommended)
 
-1. Go to **[Releases](https://github.com/bcf-rs/bcf/releases/latest)**
-2. Download the archive for your OS
-3. Extract and run:
-   - **Windows:** Unzip → double-click `bcf.exe`
-   - **macOS:** Unzip → right-click `BCF` → **Open** → **Open**
-   - **Linux:** `tar -xzf bcf-*.tar.gz && ./bcf-*/bcf`
+No terminal, no compiler, no dependencies to hunt down:
+
+- **Windows:** download `bcf-<version>-windows-x64-setup.exe` → double-click →
+  Next → Install (per-user, no admin password). Or skip installing entirely:
+  download `bcf-<version>-windows-x64.exe` and double-click — that's the whole app.
+- **macOS:** download `bcf-<version>-macos.dmg` → double-click → drag **BCF**
+  onto **Applications**. First launch: right-click the app → **Open** → **Open**
+  (Gatekeeper, because the build is unsigned), then it opens normally forever.
+- **Linux:** download `bcf-<version>-linux-x64.AppImage` → make it executable
+  once (`chmod +x bcf-*.AppImage`, or right-click → Properties → Allow executing)
+  → double-click. It runs on any modern desktop distro (Ubuntu, Fedora, Arch,
+  Mint, EndeavourOS, …) with no installation and no root. To add it to your app
+  grid, drop the file in `~/Applications/` and use the Gearbox/AppImageLauncher
+  tool if you like — optional.
+
+Verify any download against `SHA256SUMS.txt` on the release page
+(`sha256sum -c SHA256SUMS.txt` on Linux/macOS,
+`Get-FileHash <file> -Algorithm SHA256` on Windows).
+
+Want the plain archive instead? Windows `.zip` / macOS `.zip` (with `BCF.app`) /
+Linux `.tar.gz` are published alongside the one-click files.
 
 ### Option 2: Cargo (Rust Users)
 
@@ -195,7 +210,7 @@ sudo pacman -S base-devel pkgconf libxcb libxkbcommon wayland libx11 libxi mesa
 cargo install bcf
 
 # Or build from this repo
-git clone https://github.com/bcf-rs/bcf.git
+git clone https://github.com/mohaaw/bcf.git
 cd bcf
 cargo build --release
 ./target/release/bcf        # Linux/macOS
@@ -248,7 +263,7 @@ flowchart TD
 
 ```sh
 # 1. Clone
-git clone https://github.com/bcf-rs/bcf.git
+git clone https://github.com/mohaaw/bcf.git
 cd bcf
 
 # 2. Install Rust (if not already)
@@ -353,9 +368,9 @@ See [LICENSE](LICENSE) for full text.
 
 | Resource | URL |
 |----------|-----|
-| **Releases / Downloads** | <https://github.com/bcf-rs/bcf/releases> |
-| **Issue Tracker** | <https://github.com/bcf-rs/bcf/issues> |
-| **Discussions / Q&A** | <https://github.com/bcf-rs/bcf/discussions> |
+| **Releases / Downloads** | <https://github.com/mohaaw/bcf/releases> |
+| **Issue Tracker** | <https://github.com/mohaaw/bcf/issues> |
+| **Discussions / Q&A** | <https://github.com/mohaaw/bcf/discussions> |
 | **Publishing Guide** | [PUBLISHING.md](PUBLISHING.md) |
 | **Changelog** | [CHANGELOG.md](CHANGELOG.md) |
 | **Security Policy** | [SECURITY.md](SECURITY.md) |

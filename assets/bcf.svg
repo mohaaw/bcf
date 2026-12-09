@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BCF logo">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#181E2B"/>
+      <stop offset="1" stop-color="#0D1018"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="102" fill="url(#tile)"/>
+  <g stroke="#3F9CF2" stroke-width="5" fill="none" opacity="0.45" stroke-linecap="round">
+    <path d="M40 82 H113 V143"/>
+    <path d="M472 428 H399 V367"/>
+    <path d="M431 71 V133 H380"/>
+    <path d="M81 441 V379 H133"/>
+  </g>
+  <g fill="#3F9CF2" opacity="0.7">
+    <circle cx="40" cy="82" r="6"/><circle cx="113" cy="143" r="6"/>
+    <circle cx="472" cy="428" r="6"/><circle cx="399" cy="367" r="6"/>
+    <circle cx="431" cy="71" r="6"/><circle cx="380" cy="133" r="6"/>
+    <circle cx="81" cy="441" r="6"/><circle cx="133" cy="379" r="6"/>
+  </g>
+  <!-- pins -->
+  <g fill="#3F9CF2">
+    <rect x="160" y="92"  width="24" height="48" rx="8"/>
+    <rect x="244" y="92"  width="24" height="48" rx="8"/>
+    <rect x="328" y="92"  width="24" height="48" rx="8"/>
+    <rect x="160" y="372" width="24" height="48" rx="8"/>
+    <rect x="244" y="372" width="24" height="48" rx="8"/>
+    <rect x="328" y="372" width="24" height="48" rx="8"/>
+    <rect x="92"  y="160" width="48" height="24" rx="8"/>
+    <rect x="92"  y="244" width="48" height="24" rx="8"/>
+    <rect x="92"  y="328" width="48" height="24" rx="8"/>
+    <rect x="372" y="160" width="48" height="24" rx="8"/>
+    <rect x="372" y="244" width="48" height="24" rx="8"/>
+    <rect x="372" y="328" width="48" height="24" rx="8"/>
+  </g>
+  <!-- chip body -->
+  <rect x="138" y="138" width="236" height="236" rx="26" fill="#3F9CF2"/>
+  <rect x="192" y="192" width="128" height="128" rx="18" fill="#101622" stroke="#3F9CF2" stroke-width="4"/>
+  <circle cx="215" cy="215" r="11" fill="#fff"/>
+  <g stroke="#3F9CF2" stroke-width="6" fill="none">
+    <path d="M236 236 H276 V276"/>
+  </g>
+  <g fill="#3F9CF2">
+    <rect x="228" y="228" width="16" height="16"/>
+    <rect x="268" y="228" width="16" height="16"/>
+    <rect x="268" y="268" width="16" height="16"/>
+  </g>
+</svg>
