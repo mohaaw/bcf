@@ -78,8 +78,8 @@ minutes. A red X means a build failed — see *If something goes wrong* below.
 
 1. In your repository, click **Releases** (right side), then **Draft a new
    release**.
-2. In **Choose a tag**, type `v1.2.0` and click **Create new tag on publish**.
-3. Title: `BCF v1.2.0`. Write two or three lines about what the app does, or
+2. In **Choose a tag**, type `v1.3.0` and click **Create new tag on publish**.
+3. Title: `BCF v1.3.0`. Write two or three lines about what the app does, or
    copy the top of `CHANGELOG.md`.
 4. Click **Publish release** (leave the file boxes empty).
 
@@ -88,13 +88,13 @@ starts, builds the app on three systems, and adds these files to the release:
 
 | Download | For |
 |---|---|
-| `bcf-1.2.0-windows-x64-setup.exe` | Windows installer — double-click to install (per-user, no admin) |
-| `bcf-1.2.0-windows-x64.exe` | Windows portable app — double-click to run, nothing to install |
-| `bcf-1.2.0-windows-x64.zip` | Windows portable app with README + licence |
-| `bcf-1.2.0-macos.dmg` | macOS disk image — open it and drag **BCF.app** to Applications |
-| `bcf-1.2.0-macos-universal.zip` | macOS 11 or newer, Intel and Apple silicon (`BCF.app` inside) |
-| `bcf-1.2.0-linux-x64.AppImage` | Linux one-click app — `chmod +x`, then double-click |
-| `bcf-1.2.0-linux-x64.tar.gz` | Linux (64-bit) plain binary archive |
+| `bcf-1.3.0-windows-x64-setup.exe` | Windows installer — double-click to install (per-user, no admin) |
+| `bcf-1.3.0-windows-x64.exe` | Windows portable app — double-click to run, nothing to install |
+| `bcf-1.3.0-windows-x64.zip` | Windows portable app with README + licence |
+| `bcf-1.3.0-macos.dmg` | macOS disk image — open it and drag **BCF.app** to Applications |
+| `bcf-1.3.0-macos-universal.zip` | macOS 11 or newer, Intel and Apple silicon (`BCF.app` inside) |
+| `bcf-1.3.0-linux-x64.AppImage` | Linux one-click app — `chmod +x`, then double-click |
+| `bcf-1.3.0-linux-x64.tar.gz` | Linux (64-bit) plain binary archive |
 | `SHA256SUMS.txt` | Fingerprints so people can check a download |
 
 Refresh the release page to see them. That page is now your public download
@@ -130,13 +130,13 @@ Start with GitHub Releases only. Add the others once the first release works.
 
 ## Step 5 — Publishing updates later
 
-1. Change the version in `Cargo.toml` (for example `1.2.0` → `1.2.0`).
+1. Change the version in `Cargo.toml` (for example `1.3.0` → `1.4.0`).
 2. Add a section at the top of `CHANGELOG.md` saying what changed.
 3. Commit and push.
-4. Draft a new release with the matching tag `v1.2.0` and publish it. The
+4. Draft a new release with the matching tag `v1.3.0` and publish it. The
    workflow builds and attaches everything again.
 
-Version numbers: `1.2.0` for new features, `1.1.1` for small fixes, `2.0.0` for
+Version numbers: `1.3.0` for new features, `1.1.1` for small fixes, `2.0.0` for
 a big change that breaks old habits.
 
 ---

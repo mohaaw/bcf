@@ -41,6 +41,7 @@ pub enum Icon {
     File,
     Shield,
     Hex,
+    Download,
 }
 
 /// An option in the command palette or a quick choice list.
@@ -1122,6 +1123,22 @@ fn draw_icon(p: &egui::Painter, icon: Icon, c: Pos2, size: f32, color: Color32) 
                 c + Vec2::new(0.0, -s * 0.85),
                 c + Vec2::new(0.0, -s * 0.2),
             );
+        }
+        Icon::Download => {
+            line(p, c + Vec2::new(0.0, -s), c + Vec2::new(0.0, s * 0.35));
+            line(
+                p,
+                c + Vec2::new(-s * 0.5, s * 0.05),
+                c + Vec2::new(0.0, s * 0.55),
+            );
+            line(
+                p,
+                c + Vec2::new(s * 0.5, s * 0.05),
+                c + Vec2::new(0.0, s * 0.55),
+            );
+            line(p, c + Vec2::new(-s, s * 0.65), c + Vec2::new(-s, s));
+            line(p, c + Vec2::new(-s, s), c + Vec2::new(s, s));
+            line(p, c + Vec2::new(s, s), c + Vec2::new(s, s * 0.65));
         }
         Icon::Gear => {
             p.circle_stroke(c, s * 0.5, stroke);

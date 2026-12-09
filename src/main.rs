@@ -16,12 +16,16 @@ mod edit;
 mod firmware;
 mod fit;
 mod knowledge;
+mod online;
+mod orom;
 mod pfat;
+mod protect;
 mod repair;
 mod report;
 mod smbios;
 mod toolkit;
 mod ui_kit;
+mod updater;
 mod vss;
 
 use std::path::{Path, PathBuf};
@@ -114,6 +118,7 @@ enum Tab {
     Fix,
     Create,
     Stock,
+    Downloads,
     Tools,
     Devices,
     Learn,
@@ -121,7 +126,7 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 15] = [
+    const ALL: [Tab; 16] = [
         Tab::Home,
         Tab::Open,
         Tab::Overview,
@@ -133,6 +138,7 @@ impl Tab {
         Tab::Fix,
         Tab::Create,
         Tab::Stock,
+        Tab::Downloads,
         Tab::Tools,
         Tab::Devices,
         Tab::Learn,
@@ -152,6 +158,7 @@ impl Tab {
             Tab::Fix => "Fix",
             Tab::Create => "Create",
             Tab::Stock => "Stock builder",
+            Tab::Downloads => "Downloads",
             Tab::Tools => "Tools",
             Tab::Devices => "Devices",
             Tab::Learn => "Learn",
@@ -172,6 +179,7 @@ impl Tab {
             Tab::Fix => Icon::Shield,
             Tab::Create => Icon::Plus,
             Tab::Stock => Icon::Box,
+            Tab::Downloads => Icon::Download,
             Tab::Tools => Icon::Gear,
             Tab::Devices => Icon::Chip,
             Tab::Learn => Icon::Book,
@@ -207,10 +215,13 @@ impl Tab {
             Tab::Fix => "repair me engine password nvram clear",
             Tab::Create => "edit mac replace pad resize blank split checksum capsule",
             Tab::Stock => "vendor update exe cab cap zip extract",
-            Tab::Tools => "ec msdm key identity nvram me txr donor",
+            Tab::Downloads => {
+                "download vendor page hp dell lenovo samsung apple catalog microsoft online"
+            }
+            Tab::Tools => "ec msdm key identity nvram me txr donor orom option rom companion",
             Tab::Devices => "machine family chip flash jedec voltage bios maker",
             Tab::Learn => "guide article glossary help",
-            Tab::About => "licence version settings shortcuts",
+            Tab::About => "licence version settings shortcuts updates upgrade",
         }
     }
 }
@@ -227,6 +238,7 @@ enum PickFor {
     TransplantSource,
     VssImport,
     VssSidecar,
+    DownloadDest,
 }
 
 /// A command that can be run from the quick-jump palette.
@@ -236,6 +248,7 @@ enum Cmd {
     OpenImage,
     OpenStock,
     Settings,
+    CheckUpdates,
     ToggleTheme,
     ToggleMotion,
     SaveReport,
@@ -363,6 +376,47 @@ struct App {
     // Interactive experience.
     appearance: Appearance,
     applied_appearance: Option<Appearance>,
+
+    // Update manager (see updater.rs). All network/disk work runs on a
+    // background thread; results arrive here through the channel and are
+    // applied in update() via toasts, the banner and the activity log.
+    update_settings: updater::UpdateSettings,
+    update_tx: Option<std::sync::mpsc::Sender<updater::UpdateEvent>>,
+    update_rx: Option<std::sync::mpsc::Receiver<updater::UpdateEvent>>,
+    update_checking: bool,
+    update_installing: bool,
+    available_update: Option<updater::ReleaseInfo>,
+    pending_restart_path: Option<PathBuf>,
+    pending_restart_at: f64,
+
+    // Online features (see online.rs). Master toggle defaults OFF: while
+    // off, no sockets, no watcher thread activity, and the update check
+    // above is gated off as well.
+    online_settings: online::OnlineSettings,
+    online_tx: Option<std::sync::mpsc::Sender<online::DownloadEvent>>,
+    online_rx: Option<std::sync::mpsc::Receiver<online::DownloadEvent>>,
+    online_downloading: bool,
+    online_progress: u64,
+    download_url_input: String,
+    download_dest_input: String,
+    download_result: Option<(PathBuf, String)>,
+    hp_input: String,
+    dell_input: String,
+    catalog_input: String,
+    watch_known: Vec<PathBuf>,
+    watch_last_check: f64,
+    watch_pending: Option<PathBuf>,
+
+    // Derived from the open image / config (rebuilt on open and on edit).
+    cse_db: Vec<cse::CseDbEntry>,
+    cse_db_path: Option<PathBuf>,
+    cse_manifest_full: Option<cse::CseManifest>,
+    companions: Vec<toolkit::CompanionComponent>,
+    oroms: Vec<orom::OromInfo>,
+    protection_findings: Vec<protect::ProtectionFinding>,
+    vendor_rows: Vec<(String, String)>,
+    msdm_key_input: String,
+
     settings_open: bool,
     palette: Palette,
     tip_index: usize,
@@ -457,6 +511,36 @@ impl Default for App {
             status: vec!["Welcome to BCF. Drag a firmware file or a vendor update onto the window, or use Home to pick a job.".to_string()],
             appearance: Appearance::default(),
             applied_appearance: None,
+            update_settings: updater::UpdateSettings::default(),
+            update_tx: None,
+            update_rx: None,
+            update_checking: false,
+            update_installing: false,
+            available_update: None,
+            pending_restart_path: None,
+            pending_restart_at: 0.0,
+            online_settings: online::OnlineSettings::default(),
+            online_tx: None,
+            online_rx: None,
+            online_downloading: false,
+            online_progress: 0,
+            download_url_input: String::new(),
+            download_dest_input: String::new(),
+            download_result: None,
+            hp_input: String::new(),
+            dell_input: String::new(),
+            catalog_input: String::new(),
+            watch_known: Vec::new(),
+            watch_last_check: 0.0,
+            watch_pending: None,
+            cse_db: Vec::new(),
+            cse_db_path: None,
+            cse_manifest_full: None,
+            companions: Vec::new(),
+            oroms: Vec::new(),
+            protection_findings: Vec::new(),
+            vendor_rows: Vec::new(),
+            msdm_key_input: String::new(),
             settings_open: false,
             palette: Palette::default(),
             tip_index: 0,
@@ -482,10 +566,364 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let appearance = ui_kit::load_appearance();
         install_theme(&cc.egui_ctx, appearance);
-        App {
+        let update_settings = updater::load_update_settings();
+        let online_settings = online::load_online_settings();
+        let (cse_db, cse_db_path) = cse::load_external_db();
+        // Sprint H gate: the update check runs only when BOTH the master
+        // Online toggle (default OFF) and the update check's own toggle
+        // allow it. With the master toggle off the app makes zero network
+        // calls — structurally, not just visually.
+        let due = online_settings.enabled()
+            && updater::should_auto_check(&update_settings, updater::unix_now());
+        let mut app = App {
             appearance,
             applied_appearance: Some(appearance),
+            update_settings,
+            online_settings,
+            cse_db,
+            cse_db_path,
             ..Self::default()
+        };
+        // Notify-only startup check, at most once per 24h, on a background
+        // thread so the window opens instantly even when offline.
+        if due {
+            app.start_update_check(&cc.egui_ctx, false);
+        }
+        app
+    }
+
+    /// Activity-log entry with no toast popup (automatic check results).
+    fn log_only(&mut self, msg: impl Into<String>) {
+        self.status.push(msg.into());
+        if self.status.len() > 200 {
+            self.status.remove(0);
+        }
+    }
+
+    fn ensure_update_channel(&mut self) {
+        if self.update_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.update_tx = Some(tx);
+            self.update_rx = Some(rx);
+        }
+    }
+
+    /// Start a release check on a background thread. `manual` checks ignore
+    /// the 24h throttle; automatic ones are gated by `should_auto_check`
+    /// before this is called at startup.
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        // Master online gate (Sprint H): with Online features off, no
+        // network thread is ever spawned — manual checks say so plainly.
+        if !self.online_settings.enabled() {
+            if manual {
+                self.toast(
+                    "Online features are off — enable them in Settings (Ctrl+,) to check for updates.",
+                );
+            }
+            return;
+        }
+        if self.update_checking {
+            if manual {
+                self.toast("Already checking for updates…");
+            }
+            return;
+        }
+        self.ensure_update_channel();
+        let Some(tx) = self.update_tx.clone() else {
+            return;
+        };
+        self.update_checking = true;
+        let egui_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let outcome = updater::fetch_latest_release();
+            let _ = tx.send(updater::UpdateEvent::CheckComplete { manual, outcome });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    /// With auto-update on, download + verify + swap on a background thread.
+    /// Platforms/installs that cannot be replaced safely stay notify-only.
+    fn maybe_start_auto_install(&mut self, ctx: &egui::Context, release: &updater::ReleaseInfo) {
+        if self.update_installing
+            || !self.update_settings.auto_update
+            || !self.online_settings.enabled()
+        {
+            return;
+        }
+        let decision =
+            updater::auto_install_decision(std::env::consts::OS, updater::appimage_present(), true);
+        match decision {
+            updater::AutoInstallDecision::Start => {
+                self.ensure_update_channel();
+                let Some(tx) = self.update_tx.clone() else {
+                    return;
+                };
+                self.update_installing = true;
+                let tag = release.tag.clone();
+                let release = release.clone();
+                let egui_ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let outcome = updater::download_and_install(&release);
+                    let _ = tx.send(updater::UpdateEvent::InstallComplete { tag, outcome });
+                    egui_ctx.request_repaint();
+                });
+            }
+            updater::AutoInstallDecision::NotifyOnly => {
+                self.log_only(format!(
+                    "Update found; automatic install is not available here, so nothing was downloaded. {}",
+                    updater::auto_update_platform_note()
+                ));
+            }
+            updater::AutoInstallDecision::Disabled => {}
+        }
+    }
+
+    /// Apply everything the background threads have reported. Runs every
+    /// frame but only touches the channel; the GUI never waits on network
+    /// or disk replacement here.
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.update_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                updater::UpdateEvent::CheckComplete { manual, outcome } => {
+                    self.update_checking = false;
+                    match outcome {
+                        Ok(release) => {
+                            self.update_settings.last_checked = updater::unix_now();
+                            updater::save_update_settings(&self.update_settings);
+                            let current = env!("CARGO_PKG_VERSION");
+                            if updater::is_newer_than(&release.tag, current) {
+                                if updater::should_show_banner(
+                                    &self.update_settings,
+                                    &release,
+                                    manual,
+                                ) {
+                                    self.available_update = Some(release.clone());
+                                    self.notify(
+                                        ToastKind::Good,
+                                        format!(
+                                            "BCF {} is available.",
+                                            updater::display_version(&release.tag)
+                                        ),
+                                    );
+                                    self.maybe_start_auto_install(ctx, &release);
+                                } else {
+                                    self.log_only(format!(
+                                        "BCF {} is available (you chose Later for this version).",
+                                        updater::display_version(&release.tag)
+                                    ));
+                                }
+                            } else {
+                                self.available_update = None;
+                                if manual {
+                                    self.notify(
+                                        ToastKind::Good,
+                                        format!("BCF is up to date (v{current})."),
+                                    );
+                                } else {
+                                    self.log_only("Update check done: BCF is up to date.");
+                                }
+                            }
+                        }
+                        Err(reason) => {
+                            if manual {
+                                self.notify(
+                                    ToastKind::Bad,
+                                    format!("Update check failed: {reason}"),
+                                );
+                            } else {
+                                // Automatic checks fail silently into the log.
+                                self.log_only(format!("Update check failed: {reason}"));
+                            }
+                        }
+                    }
+                }
+                updater::UpdateEvent::InstallComplete { tag, outcome } => {
+                    self.update_installing = false;
+                    match outcome {
+                        Ok(path) => {
+                            self.notify(
+                                ToastKind::Good,
+                                format!(
+                                    "BCF updated to {} — restarting.",
+                                    updater::display_version(&tag)
+                                ),
+                            );
+                            self.pending_restart_path = Some(path);
+                            self.pending_restart_at = self.now + 0.9;
+                            ctx.request_repaint_after(std::time::Duration::from_millis(950));
+                        }
+                        Err(reason) => {
+                            self.notify(ToastKind::Bad, format!("Update install failed: {reason}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recompute detection caches (protection findings, vendor rows) for
+    /// the currently open image. Called on open and after an edit replaces
+    /// the image bytes.
+    fn refresh_derived(&mut self) {
+        match &self.image {
+            Some(img) => {
+                self.protection_findings = protect::detect(img);
+                self.vendor_rows = protect::vendor_info_rows(img);
+            }
+            None => {
+                self.protection_findings.clear();
+                self.vendor_rows.clear();
+            }
+        }
+    }
+
+    fn ensure_online_channel(&mut self) {
+        if self.online_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.online_tx = Some(tx);
+            self.online_rx = Some(rx);
+        }
+    }
+
+    /// Start a gated download on a background thread. When online features
+    /// are off this only explains (and touches nothing).
+    fn start_download(&mut self, ctx: &egui::Context) {
+        if self.online_downloading {
+            self.toast("A download is already running…");
+            return;
+        }
+        if !self.online_settings.can_download() {
+            self.toast(
+                "Downloads are off — enable Online features in Settings (Ctrl+,) first. No network call was made.",
+            );
+            return;
+        }
+        let url = self.download_url_input.trim().to_string();
+        let dest = PathBuf::from(self.download_dest_input.trim());
+        if url.is_empty() || dest.as_os_str().is_empty() {
+            self.toast("Paste a download link and choose where to save it first.");
+            return;
+        }
+        self.ensure_online_channel();
+        let Some(tx) = self.online_tx.clone() else {
+            return;
+        };
+        let settings = self.online_settings.clone();
+        self.online_downloading = true;
+        self.online_progress = 0;
+        self.download_result = None;
+        let egui_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let progress_tx = tx.clone();
+            let outcome = online::download_file(&settings, &url, &dest, &move |n| {
+                let _ = progress_tx.send(online::DownloadEvent::Progress { read: n });
+            });
+            let _ = tx.send(online::DownloadEvent::Done {
+                dest: dest.clone(),
+                outcome,
+            });
+            egui_ctx.request_repaint();
+        });
+    }
+
+    fn poll_download_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.online_rx {
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        for event in events {
+            match event {
+                online::DownloadEvent::Progress { read } => {
+                    self.online_progress = read;
+                }
+                online::DownloadEvent::Done { dest, outcome } => {
+                    self.online_downloading = false;
+                    match outcome {
+                        Ok(sha) => {
+                            self.download_result = Some((dest.clone(), sha.clone()));
+                            self.notify(
+                                ToastKind::Good,
+                                format!("Downloaded {} — SHA-256 {sha}", dest.display()),
+                            );
+                        }
+                        Err(reason) => {
+                            self.notify(ToastKind::Bad, format!("Download failed: {reason}"));
+                        }
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// FileMon-style watcher (opt-in): poll the chosen folder every ~1.5 s
+    /// using only `std::fs`. Never executes or auto-imports anything; a new
+    /// firmware-like file becomes a toast plus an action card on the
+    /// Downloads tab.
+    fn poll_watcher(&mut self) {
+        if !self.online_settings.can_watch() {
+            return;
+        }
+        if self.now - self.watch_last_check < 1.5 {
+            return;
+        }
+        self.watch_last_check = self.now;
+        let dir = self.online_settings.watch_dir();
+        let current = online::scan_watch_folder(&dir);
+        if self.watch_known.is_empty() {
+            // First poll after enabling: baseline only, no toasts for
+            // files that were already there.
+            self.watch_known = current;
+            return;
+        }
+        let fresh = online::new_watch_files(&self.watch_known, &current);
+        self.watch_known = current;
+        if let Some(first) = fresh.first() {
+            if self.watch_pending.as_ref() != Some(first) {
+                self.watch_pending = Some(first.clone());
+                self.toast(format!(
+                    "New firmware-like file appeared: {} — open it from the Downloads tab.",
+                    first
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| first.display().to_string())
+                ));
+            }
+        }
+    }
+
+    /// After a successful swap the toast gets a short moment on screen,
+    /// then the new build is spawned and this process exits.
+    fn check_pending_restart(&mut self) {
+        let Some(path) = self.pending_restart_path.clone() else {
+            return;
+        };
+        if self.now < self.pending_restart_at {
+            return;
+        }
+        match std::process::Command::new(&path)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+        {
+            Ok(_) => std::process::exit(0),
+            Err(e) => {
+                self.pending_restart_path = None;
+                self.notify(
+                    ToastKind::Bad,
+                    format!("BCF was updated but could not restart: {e}"),
+                );
+            }
         }
     }
 
@@ -545,6 +983,9 @@ impl App {
         self.image = Some(img);
         self.last_repair = None;
         self.me_info = None;
+        self.cse_manifest_full = None;
+        self.companions.clear();
+        self.oroms.clear();
         self.ec_splits.clear();
         self.ec_hints.clear();
         self.nvram.clear();
@@ -577,6 +1018,7 @@ impl App {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(6);
+        self.refresh_derived();
         self.tab = Tab::Overview;
         self.log(format!(
             "Opened {} ({}, {}).",
@@ -731,6 +1173,10 @@ impl App {
             self.identity.clear();
             self.transplant_target_fields.clear();
             self.transplant_rows.clear();
+            self.cse_manifest_full = None;
+            self.companions.clear();
+            self.oroms.clear();
+            self.refresh_derived();
         }
         self.last_repair = Some(out);
         self.log(summary);
@@ -756,6 +1202,9 @@ impl App {
             PickFor::Stock => Path::new(self.stock_input.trim())
                 .parent()
                 .map(|p| p.to_path_buf()),
+            PickFor::DownloadDest => Path::new(self.download_dest_input.trim())
+                .parent()
+                .map(|p| p.to_path_buf()),
             _ => self
                 .image
                 .as_ref()
@@ -767,6 +1216,11 @@ impl App {
 
         let name = if for_ == PickFor::SaveOutput {
             Path::new(self.save_input.trim())
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else if for_ == PickFor::DownloadDest {
+            Path::new(self.download_dest_input.trim())
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
@@ -821,6 +1275,10 @@ impl App {
                 self.vss_sidecar_input = path.display().to_string();
                 self.tab = Tab::Tools;
             }
+            PickFor::DownloadDest => {
+                self.download_dest_input = path.display().to_string();
+                self.tab = Tab::Downloads;
+            }
         }
     }
 
@@ -843,6 +1301,7 @@ impl App {
             PickFor::TransplantSource => "Choose the source dump for identity copy",
             PickFor::VssImport => "Choose an exported settings store",
             PickFor::VssSidecar => "Choose the store sidecar text file",
+            PickFor::DownloadDest => "Choose where the download is saved",
         };
 
         let mut choose_with_enter = false;
@@ -952,7 +1411,8 @@ impl App {
                                 .clicked()
                             {
                                 p.name = name.clone();
-                                if p.for_ != PickFor::SaveOutput {
+                                if p.for_ != PickFor::SaveOutput && p.for_ != PickFor::DownloadDest
+                                {
                                     chosen = Some(path.clone());
                                 }
                             }
@@ -978,7 +1438,8 @@ impl App {
                     if name_resp.lost_focus() && enter && !p.name.trim().is_empty() {
                         choose_with_enter = true;
                     }
-                    let action = if p.for_ == PickFor::SaveOutput {
+                    let action = if p.for_ == PickFor::SaveOutput || p.for_ == PickFor::DownloadDest
+                    {
                         "Save here"
                     } else {
                         "Choose"
@@ -993,7 +1454,7 @@ impl App {
                 if choose_with_enter && !p.name.trim().is_empty() {
                     chosen = Some(p.dir.join(p.name.trim()));
                 }
-                if p.for_ == PickFor::SaveOutput {
+                if p.for_ == PickFor::SaveOutput || p.for_ == PickFor::DownloadDest {
                     ui.label(
                         egui::RichText::new(
                             "Pick a folder above, type the file name, then press Save here.",
@@ -1057,6 +1518,11 @@ impl eframe::App for App {
             self.applied_appearance = Some(self.appearance);
         }
 
+        self.poll_update_events(ctx);
+        self.poll_download_events(ctx);
+        self.poll_watcher();
+        self.check_pending_restart();
+
         self.handle_shortcuts(ctx);
 
         // Drag-and-drop anywhere on the window.
@@ -1091,6 +1557,7 @@ impl eframe::App for App {
 
         self.ui_picker(ctx);
         self.ui_top_bar(ctx);
+        self.ui_update_banner(ctx);
         self.ui_nav(ctx);
         self.ui_status_bar(ctx);
         self.ui_central(ctx);
@@ -1261,6 +1728,71 @@ impl App {
             });
     }
 
+    /// Slim persistent banner under the top bar while a newer BCF waits.
+    /// [View release] opens the release page in the system browser (egui's
+    /// own open_url handles the platform launch; no extra process crates);
+    /// [Later] dismisses exactly this version.
+    fn ui_update_banner(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.available_update.clone() else {
+            return;
+        };
+        let note = if self.update_settings.auto_update
+            && updater::auto_install_decision(
+                std::env::consts::OS,
+                updater::appimage_present(),
+                true,
+            ) == updater::AutoInstallDecision::NotifyOnly
+        {
+            Some(updater::auto_update_platform_note())
+        } else {
+            None
+        };
+        let installing = self.update_installing;
+        let mut view_release = false;
+        let mut later = false;
+        egui::TopBottomPanel::top("update_banner")
+            .frame(
+                egui::Frame::new()
+                    .fill(ACCENT.gamma_multiply(0.14))
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "BCF {} is available",
+                            updater::display_version(&release.tag)
+                        ))
+                        .strong(),
+                    );
+                    if installing {
+                        ui.label("Downloading and installing the update…");
+                    }
+                    if ui.button("View release").clicked() {
+                        view_release = true;
+                    }
+                    if ui.button("Later").clicked() {
+                        later = true;
+                    }
+                    if let Some(note) = note {
+                        ui.label(egui::RichText::new(note).size(10.5).color(MUTED));
+                    }
+                });
+            });
+        if view_release && !release.html_url.trim().is_empty() {
+            ctx.open_url(egui::OpenUrl::new_tab(release.html_url.clone()));
+        }
+        if later {
+            self.update_settings.dismissed = release.tag.clone();
+            updater::save_update_settings(&self.update_settings);
+            self.available_update = None;
+            self.log_only(format!(
+                "Update reminder dismissed for {}.",
+                updater::display_version(&release.tag)
+            ));
+        }
+    }
+
     fn ui_nav(&mut self, ctx: &egui::Context) {
         let panel = ctx.style().visuals.panel_fill;
         let (regions, volumes, stock) = {
@@ -1295,7 +1827,14 @@ impl App {
             ),
             (
                 "Build & repair",
-                &[Tab::Compare, Tab::Fix, Tab::Create, Tab::Stock, Tab::Tools],
+                &[
+                    Tab::Compare,
+                    Tab::Fix,
+                    Tab::Create,
+                    Tab::Stock,
+                    Tab::Downloads,
+                    Tab::Tools,
+                ],
             ),
             ("Reference", &[Tab::Devices, Tab::Learn, Tab::About]),
         ];
@@ -1459,6 +1998,7 @@ impl App {
                     Tab::Fix => self.ui_fix(ui),
                     Tab::Create => self.ui_create(ui),
                     Tab::Stock => self.ui_stock(ui),
+                    Tab::Downloads => self.ui_downloads(ui),
                     Tab::Tools => self.ui_tools(ui),
                     Tab::Devices => self.ui_devices(ui),
                     Tab::Learn => self.ui_learn(ui),
@@ -1475,6 +2015,9 @@ impl App {
             return;
         }
         let mut open = true;
+        let update_before = self.update_settings.clone();
+        let online_before = self.online_settings.clone();
+        let mut want_update_check = false;
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
@@ -1535,6 +2078,110 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.separator();
+                ui.label(egui::RichText::new("Updates").strong());
+                ui.checkbox(
+                    &mut self.update_settings.check_on_startup,
+                    "Check for updates on startup",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Sends one request to the GitHub API on startup, but only when Online features (below) are also on. Nothing is downloaded automatically.",
+                    )
+                    .size(10.5)
+                    .color(ui_kit::MUTED),
+                );
+                ui.checkbox(
+                    &mut self.update_settings.auto_update,
+                    "Download and install updates automatically (portable Windows exe and Linux AppImage only; other installs get a link)",
+                );
+                ui.label(
+                    egui::RichText::new(updater::auto_update_platform_note())
+                        .size(10.5)
+                        .color(ui_kit::MUTED),
+                );
+                ui.horizontal(|ui| {
+                    let label = if self.update_checking {
+                        "Checking for updates…"
+                    } else {
+                        "Check for updates"
+                    };
+                    if ui
+                        .add_enabled(!self.update_checking, egui::Button::new(label))
+                        .clicked()
+                    {
+                        want_update_check = true;
+                    }
+                    if self.update_installing {
+                        ui.label(egui::RichText::new("Installing update…").size(11.0));
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Online features").strong());
+                ui.checkbox(
+                    &mut self.online_settings.master,
+                    "Turn on Online features",
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Off by default. While off, BCF makes no network calls at all — no update check, no downloads, no folder watching. \
+                         When on, BCF contacts only the hosts listed below, and only for pages/downloads you start.",
+                    )
+                    .size(10.5)
+                    .color(ui_kit::MUTED),
+                );
+                let master_on = self.online_settings.master;
+                ui.add_enabled_ui(master_on, |ui| {
+                    ui.checkbox(
+                        &mut self.online_settings.vendor_pages,
+                        "Vendor support pages (Downloads tab)",
+                    );
+                    ui.checkbox(
+                        &mut self.online_settings.downloads,
+                        "File downloads to a folder I choose",
+                    );
+                    ui.checkbox(
+                        &mut self.online_settings.catalog,
+                        "Microsoft Update Catalog search page",
+                    );
+                    ui.checkbox(
+                        &mut self.online_settings.file_watcher,
+                        "Watch a folder for new firmware files (warn only — never runs or imports anything)",
+                    );
+                });
+                ui.add_enabled_ui(master_on && self.online_settings.file_watcher, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Watch folder:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.online_settings.watch_folder)
+                                .desired_width(210.0)
+                                .hint_text("empty = temp folder"),
+                        );
+                    });
+                });
+                ui.label(
+                    egui::RichText::new(online::HOSTS_DISCLOSURE)
+                        .size(10.0)
+                        .color(ui_kit::MUTED),
+                );
+                ui.label({
+                    let text = match &self.cse_db_path {
+                        Some(p) if !self.cse_db.is_empty() => format!(
+                            "ME database: {} entr{} loaded from {}",
+                            self.cse_db.len(),
+                            if self.cse_db.len() == 1 { "y" } else { "ies" },
+                            p.display()
+                        ),
+                        Some(p) => format!(
+                            "ME database: no usable entries in {} (nothing loaded)",
+                            p.display()
+                        ),
+                        None => "ME database: None loaded (no cse-db.json in the BCF settings folder)".to_string(),
+                    };
+                    egui::RichText::new(text).size(10.5).color(ui_kit::MUTED)
+                });
+                ui.add_space(10.0);
+                ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("Reset to defaults").clicked() {
                         self.appearance = Appearance::default();
@@ -1556,6 +2203,24 @@ impl App {
             });
         if !open {
             self.settings_open = false;
+        }
+        if self.update_settings != update_before {
+            updater::save_update_settings(&self.update_settings);
+        }
+        if self.online_settings != online_before {
+            online::save_online_settings(&self.online_settings);
+            // Newly enabled watcher: take a baseline silently so files
+            // that were already in the folder don't pop up as "new".
+            if self.online_settings.can_watch()
+                && (!online_before.can_watch()
+                    || online_before.watch_dir() != self.online_settings.watch_dir())
+            {
+                self.watch_known = online::scan_watch_folder(&self.online_settings.watch_dir());
+                self.watch_last_check = self.now;
+            }
+        }
+        if want_update_check {
+            self.start_update_check(ctx, true);
         }
     }
 
@@ -1601,7 +2266,13 @@ impl App {
                 "Open settings",
                 "Ctrl ,",
                 Cmd::Settings,
-                "settings theme size".into(),
+                "settings theme size updates".into(),
+            ),
+            (
+                "Check for updates",
+                "",
+                Cmd::CheckUpdates,
+                "update upgrade new version github".into(),
             ),
         ];
         for tab in Tab::ALL {
@@ -1644,10 +2315,10 @@ impl App {
                 }
             }
             Cmd::Settings => self.settings_open = true,
+            Cmd::CheckUpdates => self.start_update_check(ctx, true),
             Cmd::ToggleTheme => self.appearance.dark = !self.appearance.dark,
             Cmd::ToggleMotion => self.appearance.motion = !self.appearance.motion,
         }
-        let _ = ctx;
     }
 
     fn ui_palette(&mut self, ctx: &egui::Context) {
@@ -1921,6 +2592,8 @@ impl App {
                 notes,
                 cse_manifest,
                 protections,
+                vendor_rows,
+                protection_findings,
             ) = {
                 let img = self.image.as_ref().unwrap();
                 (
@@ -1950,6 +2623,8 @@ impl App {
                     img.notes.clone(),
                     img.cse_manifest.clone(),
                     img.protections.clone(),
+                    self.vendor_rows.clone(),
+                    self.protection_findings.clone(),
                 )
             };
 
@@ -2002,6 +2677,43 @@ impl App {
                             "This image appears to come from a protected platform (HP Sure Start / signed firmware): edits may be rejected or automatically reverted. Keep your verified backup.",
                         );
                     });
+            }
+
+            if !vendor_rows.is_empty() {
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Vendor BIOS info").strong().color(ACCENT));
+                egui::Grid::new("vendor_info")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([14.0, 3.0])
+                    .show(ui, |ui| {
+                        for (k, v) in &vendor_rows {
+                            ui.label(egui::RichText::new(k).strong());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            if !protection_findings.is_empty() {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Locks & protections detected (detection only)")
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.label(
+                    "BCF reports what it found and the legitimate owner route. It never reads secret values, generates codes, or removes locks/enrollment/persistence — detection and guidance is the ceiling here.",
+                );
+                for f in &protection_findings {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(egui::RichText::new(&f.title).strong().color(WARN));
+                        ui.label(format!("Evidence: {}", f.evidence));
+                        ui.label(&f.explanation);
+                        ui.label(egui::RichText::new(&f.recovery).italics());
+                    });
+                }
             }
 
             if !regions.is_empty() {
@@ -3049,6 +3761,265 @@ impl App {
     // Stock firmware builder
     // -----------------------------------------------------------------------
 
+    fn ui_downloads(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Downloads");
+            ui.label(
+                "Optional online help: open the machine maker's support page, or download a file you link to. \
+                 Everything here is OFF until you turn on Online features in Settings — while it is off, BCF makes no network calls at all.",
+            );
+            ui.add_space(8.0);
+
+            if !self.online_settings.enabled() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Online features are disabled")
+                            .strong()
+                            .color(WARN),
+                    );
+                    ui.label(
+                        "No network calls have been made. Turn on Online features in Settings (Ctrl+,) to use vendor pages and downloads. \
+                         When enabled, BCF contacts only these hosts:",
+                    );
+                    for host in online::CONTACTED_HOSTS {
+                        ui.label(format!("• {host}"));
+                    }
+                    if ui.button("Open Settings").clicked() {
+                        self.settings_open = true;
+                    }
+                });
+                return;
+            }
+
+            let mut open_url: Option<String> = None;
+
+            // Watcher-found file action card.
+            if let Some(path) = self.watch_pending.clone() {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "New firmware-like file: {}",
+                            path.display()
+                        ))
+                        .strong()
+                        .color(ACCENT),
+                    );
+                    ui.label("The folder watcher (Settings → Online features) spotted this file. Nothing was executed or imported — choose what to do with it:");
+                    ui.horizontal(|ui| {
+                        if ui.button("Open in Inspector").clicked() {
+                            self.open_dropped(&path);
+                            self.watch_pending = None;
+                        }
+                        if ui.button("Open in Stock Builder").clicked() {
+                            match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    self.load_stock(&path, bytes);
+                                    self.watch_pending = None;
+                                }
+                                Err(e) => self.log(format!("Could not read {}: {e}", path.display())),
+                            }
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.watch_pending = None;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+            }
+
+            // Vendor support pages (browser opens only).
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Vendor support pages").strong().color(ACCENT));
+                ui.label("These open the maker's page in your browser. BCF adds nothing to the visit except the page address.");
+                let pages_ok = self.online_settings.can_open_vendor_pages();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hp_input)
+                            .desired_width(180.0)
+                            .hint_text("HP SoftPaq, e.g. sp53595"),
+                    );
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("HP SoftPaq download"))
+                        .clicked()
+                    {
+                        match online::hp_softpaq_url(&self.hp_input) {
+                            Some(u) => open_url = Some(u),
+                            None => self.toast("Type a SoftPaq number like sp53595 first."),
+                        }
+                    }
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("HP drivers"))
+                        .clicked()
+                    {
+                        open_url = Some(online::HP_SUPPORT_URL.to_string());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.dell_input)
+                            .desired_width(180.0)
+                            .hint_text("Dell driver ID, e.g. 7WNJX"),
+                    );
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("Dell driver page"))
+                        .clicked()
+                    {
+                        match online::dell_driver_url(&self.dell_input) {
+                            Some(u) => open_url = Some(u),
+                            None => self.toast("Type a Dell driver ID like 7WNJX first."),
+                        }
+                    }
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("Dell drivers"))
+                        .clicked()
+                    {
+                        open_url = Some(online::DELL_SUPPORT_URL.to_string());
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("Lenovo PC Support"))
+                        .clicked()
+                    {
+                        open_url = Some(online::LENOVO_SUPPORT_URL.to_string());
+                    }
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("Samsung downloads"))
+                        .clicked()
+                    {
+                        open_url = Some(online::SAMSUNG_SUPPORT_URL.to_string());
+                    }
+                    if ui
+                        .add_enabled(pages_ok, egui::Button::new("Apple downloads"))
+                        .clicked()
+                    {
+                        open_url = Some(online::APPLE_SUPPORT_URL.to_string());
+                    }
+                });
+                if !pages_ok {
+                    ui.label(
+                        egui::RichText::new("Vendor pages are turned off in Settings → Online features.")
+                            .color(MUTED),
+                    );
+                }
+            });
+
+            ui.add_space(8.0);
+            // Microsoft Update Catalog: search page in the browser (BCF does
+            // not scrape the catalog service behind its web page).
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Microsoft Update Catalog")
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.label("BCF opens the catalog's public search page in your browser (the catalog's download service needs a browser session, and BCF won't scrape around it). Copy the download link from the catalog page into the box below.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.catalog_input)
+                            .desired_width(280.0)
+                            .hint_text("search, e.g. Intel Management Engine 16.1"),
+                    );
+                    if ui
+                        .add_enabled(
+                            self.online_settings.can_use_catalog(),
+                            egui::Button::new("Open catalog search"),
+                        )
+                        .clicked()
+                    {
+                        open_url = Some(online::microsoft_catalog_url(&self.catalog_input));
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            // Direct download manager.
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Download a file link")
+                        .strong()
+                        .color(ACCENT),
+                );
+                ui.label("Paste an https:// link (from a vendor page or the catalog), choose where to save it, then Download. BCF shows the SHA-256 afterwards so you can check it against the maker's published hash. The file is never run automatically.");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.download_url_input)
+                        .desired_width(560.0)
+                        .hint_text("https://… download link"),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.download_dest_input)
+                            .desired_width(420.0)
+                            .hint_text("where to save (new folder/file name)"),
+                    );
+                    if ui.button("Browse…").clicked() {
+                        self.open_picker(PickFor::DownloadDest);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let label = if self.online_downloading {
+                        format!(
+                            "Downloading… {} so far",
+                            firmware::format_size(self.online_progress as usize)
+                        )
+                    } else {
+                        "Download".to_string()
+                    };
+                    let ctx = ui.ctx().clone();
+                    if ui
+                        .add_enabled(
+                            !self.online_downloading && self.online_settings.can_download(),
+                            egui::Button::new(label),
+                        )
+                        .clicked()
+                    {
+                        self.start_download(&ctx);
+                    }
+                    if !self.online_settings.can_download() {
+                        ui.label(
+                            egui::RichText::new("Downloads are turned off in Settings.")
+                                .color(MUTED),
+                        );
+                    }
+                });
+                if let Some((dest, sha)) = self.download_result.clone() {
+                    ui.add_space(4.0);
+                    ui.label(format!("Saved: {}", dest.display()));
+                    ui.label(
+                        egui::RichText::new(format!("SHA-256: {sha}"))
+                            .strong()
+                            .color(GOOD),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Open in Stock Builder").clicked() {
+                            match std::fs::read(&dest) {
+                                Ok(bytes) => self.load_stock(&dest, bytes),
+                                Err(e) => {
+                                    self.log(format!("Could not read {}: {e}", dest.display()))
+                                }
+                            }
+                        }
+                        if ui.button("Open in Inspector").clicked() {
+                            self.open_dropped(&dest);
+                        }
+                    });
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(online::HOSTS_DISCLOSURE)
+                    .size(11.0)
+                    .color(MUTED),
+            );
+
+            if let Some(url) = open_url {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+        });
+    }
+
     fn ui_stock(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Create stock firmware");
@@ -3620,6 +4591,10 @@ impl App {
                 ui.label("Inspect the Intel Management Engine or TXE partition table, then replace the whole region with a donor from a matching machine.");
                 if ui.button("Inspect ME / TXE region").clicked() {
                     self.me_info = self.image.as_ref().and_then(toolkit::analyze_me);
+                    self.cse_manifest_full = self
+                        .image
+                        .as_ref()
+                        .and_then(|img| cse::parse_file(&img.data));
                     let message = match &self.me_info {
                         Some(me) => {
                             let v = me
@@ -3665,20 +4640,101 @@ impl App {
                             .color(ACCENT),
                         );
                     }
+                    if let Some(manifest) = &self.cse_manifest_full {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Marketing name: {}",
+                                manifest.marketing_label(&self.cse_db)
+                            ))
+                            .color(ACCENT),
+                        );
+                    }
+                    if let Some(img) = &self.image {
+                        let layouts = cse::layout_signatures(&img.data, 0);
+                        for (off, what) in layouts.iter().take(4) {
+                            ui.label(format!("Layout signature at 0x{off:08X}: {what}"));
+                        }
+                        let modules = cse::list_modules(&img.data, 0);
+                        if !modules.is_empty() && modules.len() != me.entries.len() {
+                            ui.label(format!(
+                                "CSE module list (standalone parse): {} module(s) — FTPR/NISP/MFS-class partitions are listed in the table below.",
+                                modules.len()
+                            ));
+                        }
+                    }
                     if !me.entries.is_empty() {
-                        egui::Grid::new("fpt").num_columns(4).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
-                            for h in ["Name", "Owner", "Offset", "Size"] {
+                        let mut save_module: Option<usize> = None;
+                        egui::Grid::new("fpt").num_columns(5).striped(true).spacing([12.0, 3.0]).show(ui, |ui| {
+                            for h in ["Name", "Owner", "Offset", "Size", ""] {
                                 ui.label(egui::RichText::new(h).strong());
                             }
                             ui.end_row();
-                            for e in me.entries.iter().take(40) {
+                            for (idx, e) in me.entries.iter().take(40).enumerate() {
                                 ui.label(&e.name);
                                 ui.label(&e.owner);
                                 ui.label(format!("0x{:08X}", e.offset));
                                 ui.label(firmware::format_size(e.len));
+                                if ui.small_button("Save module").clicked() {
+                                    save_module = Some(idx);
+                                }
                                 ui.end_row();
                             }
                         });
+                        if let Some(idx) = save_module {
+                            if let (Some(entry), Some(img)) =
+                                (me.entries.get(idx), self.image.as_ref())
+                            {
+                                let entry = entry.clone();
+                                let bytes = toolkit::extract_fpt_entry(img, &entry);
+                                let safe: String = entry
+                                    .name
+                                    .chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                                    .collect();
+                                let out = suggested_output(
+                                    &img.path,
+                                    &format!("-module-{safe}"),
+                                );
+                                self.save_bytes(
+                                    &PathBuf::from(out),
+                                    &bytes,
+                                    "CSE module (read-only extraction)",
+                                );
+                                self.log(
+                                    "Module extracted as-is — BCF does not rebuild or re-sign CSE modules."
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button("List companion components (PMC / GSC / PCHC)")
+                            .clicked()
+                        {
+                            self.companions = self
+                                .image
+                                .as_ref()
+                                .map(toolkit::companion_components)
+                                .unwrap_or_default();
+                            self.log(format!(
+                                "{} companion component(s) found.",
+                                self.companions.len()
+                            ));
+                        }
+                    });
+                    for c in self.companions.clone() {
+                        ui.label(format!(
+                            "• {} — 0x{:08X} · {} · {}{}",
+                            c.name,
+                            c.offset,
+                            firmware::format_size(c.len),
+                            c.source,
+                            c.version
+                                .map(|v| format!(" · version {v}"))
+                                .unwrap_or_default()
+                        ));
                     }
                 }
                 ui.add_space(6.0);
@@ -3757,6 +4813,60 @@ impl App {
                     .italics()
                     .color(WARN),
                 );
+            });
+
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("PCI option ROMs").strong().color(ACCENT));
+                ui.label("Scan the BIOS region for legacy PCI expansion ROMs (55 AA signature + PCIR header): vendor/device IDs, class code, size and checksum. Extraction saves the ROM bytes exactly as they appear.");
+                if ui.button("Scan for option ROMs").clicked() {
+                    self.oroms = self
+                        .image
+                        .as_ref()
+                        .map(|img| {
+                            let ranges: Vec<(usize, usize)> = img
+                                .regions
+                                .iter()
+                                .filter(|r| r.index == 1)
+                                .map(|r| (r.start, r.end))
+                                .collect();
+                            if ranges.is_empty() {
+                                orom::scan(&img.data)
+                            } else {
+                                orom::scan_ranges(&img.data, &ranges)
+                            }
+                        })
+                        .unwrap_or_default();
+                    self.log(format!("{} option ROM(s) found.", self.oroms.len()));
+                }
+                let mut save_orom: Option<usize> = None;
+                for (i, r) in self.oroms.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "0x{:08X} — vendor 0x{:04X} device 0x{:04X} · class {} · {} · checksum {}",
+                            r.offset,
+                            r.vendor_id,
+                            r.device_id,
+                            r.class_code,
+                            firmware::format_size(r.total_len),
+                            if r.checksum_ok { "ok" } else { "BAD" }
+                        ));
+                        if ui.small_button("Save ROM").clicked() {
+                            save_orom = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = save_orom {
+                    if let (Some(info), Some(img)) = (self.oroms.get(i), self.image.as_ref()) {
+                        let info = info.clone();
+                        let bytes = orom::extract(&img.data, &info);
+                        let out = suggested_output(
+                            &img.path,
+                            &format!("-orom-{:04X}{:04X}", info.vendor_id, info.device_id),
+                        );
+                        self.save_bytes(&PathBuf::from(out), &bytes, "option ROM");
+                    }
+                }
             });
 
             ui.add_space(8.0);
@@ -4072,6 +5182,37 @@ impl App {
                             self.save_bytes(&PathBuf::from(out), &bytes, "MSDM key table");
                         }
                     }
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Restore your own key")
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.label("Paste YOUR OWN Windows product key (AAAAA-BBBBB-CCCCC-DDDDD-EEEEE). BCF writes it only when this MSDM table already has a readable text slot, repairs the table checksum, and saves a NEW image for you to review in Compare. If the table stores the key only as raw binary data, BCF explains that and changes nothing.");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.msdm_key_input)
+                                .desired_width(280.0)
+                                .hint_text("your own key: XXXXX-XXXXX-XXXXX-XXXXX-XXXXX"),
+                        );
+                        if ui.button("Write my key into a copy").clicked() {
+                            let key = self.msdm_key_input.trim().to_string();
+                            if let Some(img) = self.image.as_ref() {
+                                let out = toolkit::set_msdm_ascii_key(img, &key);
+                                let changed = out.changed;
+                                let msg = out.summary.clone();
+                                self.last_repair = Some(out);
+                                self.log(msg);
+                                if changed {
+                                    self.log(
+                                        "Review the change in Compare, then save the new image from the save box."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                        }
+                    });
                 }
             });
 
@@ -5064,13 +6205,46 @@ impl App {
             ui.label(egui::RichText::new("Licence and data").strong().color(ACCENT));
             ui.label("Released under the MIT licence: free to use, change and share, with the copyright notice kept.");
             ui.label(format!(
-                "Includes {} machine families, {} BIOS makers, {} flash chips and {} guide articles. All of it is built into the program; it works offline and sends nothing anywhere.",
+                "Includes {} machine families, {} BIOS makers, {} flash chips and {} guide articles. All of it is built into the program and works offline. The only network use is the update check below: turn it off in Settings and BCF makes no network calls at all.",
                 devices::DEVICES.len(),
                 devices::BIOS_MAKERS.len(),
                 chips::CHIPS.len(),
                 knowledge::ARTICLES.len()
             ));
             ui.label("No vendor firmware, keys, logos or private region libraries are bundled.");
+        });
+        ui.add_space(8.0);
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("Updates").strong().color(ACCENT));
+            ui.label(format!(
+                "You are using BCF v{}.",
+                env!("CARGO_PKG_VERSION")
+            ));
+            ui.label(
+                "If the startup check is on (Settings), BCF sends one request to the GitHub API to see whether a newer release exists. Nothing is downloaded automatically unless you turn that on in Settings.",
+            );
+            ui.label(egui::RichText::new(updater::auto_update_platform_note()).size(11.0));
+            if let Some(release) = &self.available_update {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "BCF {} is available — see the banner at the top of the window.",
+                        updater::display_version(&release.tag)
+                    ))
+                    .strong(),
+                );
+            }
+            let label = if self.update_checking {
+                "Checking for updates…"
+            } else {
+                "Check for updates"
+            };
+            if ui
+                .add_enabled(!self.update_checking, egui::Button::new(label))
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_update_check(&ctx, true);
+            }
         });
         ui.add_space(10.0);
         ui.horizontal(|ui| {

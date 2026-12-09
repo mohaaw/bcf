@@ -1,12 +1,12 @@
 # Changelog
 
 What changed in each version. Newest first. The version in `Cargo.toml` and the
-release tag (`v1.2.0`) must match.
+release tag (`v1.3.0`) must match.
 
-## Unreleased — 2026 HP/Dell/Lenovo + CSME upgrade
+## 1.3.0 — 2026 HP/Dell/Lenovo + CSME upgrade
 
 Implements the findings in `docs/research/upgrade-2026-hp-dell-lenovo-me.md`
-(Sprints A–D, minus CLI mode). Version stays 1.2.0 until a release is cut.
+(Sprints A–L plus the GitHub update manager; CLI mode deferred).
 
 **New firmware identification**
 - CSME `$MN2`/`$MAN` manifest parser: exact version, build date, SVN, SKU
@@ -82,7 +82,103 @@ Implements the findings in `docs/research/upgrade-2026-hp-dell-lenovo-me.md`
   into a read-only opcode/parameter listing on the Stock screen; a
   script that does not validate is shown as raw hex with a "script not
   decoded" note. No script editing or re-signing.
-- Tests: 90 unit tests (up from 76), all with synthetic fixtures.
+- GitHub update manager: a notify-only check for a newer release on
+  startup (default on, at most one successful check per 24 hours, silent
+  into the activity log when offline or rate-limited), a dismissible
+  "BCF vX.Y.Z is available" banner with View release / Later, and a manual
+  "Check for updates" in Settings, About and the Ctrl+K palette. Update
+  choices are saved beside the appearance settings (`update.txt`).
+- Optional automatic install (off by default): downloads only the portable
+  Windows exe or the Linux AppImage, verifies SHA-256 against
+  `SHA256SUMS.txt` before touching anything, replaces the running file and
+  restarts. macOS stays notify-only; setup installers are never auto-run.
+  With the startup check off, BCF makes zero network calls (see the README
+  privacy notes).
+- Tests: 100 unit tests (up from 90), all with synthetic fixtures and no
+  real network calls.
+
+**Sprints H–L additions (this upgrade)**
+
+- *Opt-in online features (default OFF, zero network while off):* a master
+  "Online features" toggle in Settings gates everything below — including
+  the GitHub update check, which previously ran by default and now requires
+  the master toggle too. Settings lists exactly which hosts are contacted
+  (`api.github.com`, vendor support hosts, the Microsoft Update Catalog
+  search page, and any https link the user pastes). Sub-toggles for vendor
+  pages, downloads, the catalog, and the folder watcher.
+- *Downloads tab:* vendor support-page links (HP SoftPaq by number, Dell
+  driver ID, Lenovo/Samsung/Apple pages), a Microsoft Update Catalog search
+  that opens the public search page in the browser (BCF does not scrape the
+  catalog service, which needs a browser session — the user copies the
+  download link back), and a direct-download manager: paste an https link,
+  choose the save file, watch progress, get the SHA-256, then open the file
+  in Stock Builder or the Inspector. Nothing is ever executed.
+- *Folder watcher (opt-in):* polls one user-chosen folder (system temp by
+  default) about every 1.5 s for new `.bin/.cap/.rom/.fd/.exe` files and
+  offers to open the first new one. It never executes, never auto-imports,
+  and takes a silent baseline when enabled.
+- *Apple PBZX decoding:* PBZX streams are decoded (plain/stored chunks, XZ
+  chunks via LZMA2 including real LZMA chunks, and raw LZMA1 chunks),
+  reusing the shared LZMA1 decoder now dictionary-aware. Decoded blobs save
+  and open as the decoded payload; undecodable streams report the specific
+  chunk and reason. IM4P payloads open in the Inspector as before.
+- *ME deep end:* conservative CSME marketing-name labels (16.1 LP =
+  Alder/Raptor Lake P; 16 H = Alder/Raptor Lake H; 18–21 collective
+  Arrow/Meteor/Lunar Lake-era label with no per-chipset claim) plus an
+  optional user-supplied `cse-db.json` in the settings folder that overrides
+  them; unknown tuples show raw fields. `$FPT` module listing with
+  bounds-checked per-module extraction (read-only), `$FTBL`/`$BPDT`
+  signature positions reported without decoding their contents, companion
+  components (PMC/GSC/PCHC partitions and the FIT CSE entry) listed with
+  version text only when it parses, and a PCI option-ROM scanner
+  (55 AA + PCIR header, vendor/device/class/size, checksum reported
+  honestly, per-ROM extraction).
+- *More extractors (all static):* ASUS CAP 2 KiB-header payload detection
+  and ASUS exe-installer packages; capsule full-image vs BIOS-region-only
+  disambiguation by validating the descriptor inside the capsule;
+  Phoenix TDK/SecureCore and Award CBROM/MODBIN paired-marker detection;
+  Portwell EFI and Gigabyte desktop AMI package detection; HP EVSA
+  signature location reporting (layout undocumented — location and bound
+  only, no invented parser, truncated-input crash-safety tested).
+  Toshiba/VAIO/Panasonic/Fujitsu spans now also note an inner Microsoft
+  cabinet when one is present.
+- *Vendor BIOS info + protection detection (display only):* Overview gains
+  per-vendor evidence rows (HP BID/`XXX_MMmm`, Dell HDR/`.rcv`, Lenovo
+  machine-type/family strings, ASUS board strings) and a "Locks &
+  protections detected" report — password variable *names* (values never
+  read), Absolute/Computrace strings, HP SWAT-related strings, Chromebook
+  enrollment indicators, Apple Activation Lock-related strings — each with
+  the legitimate owner-recovery route. Detection and guidance only: no
+  password generators, no unlock codes, no removal/bypass of any kind.
+- *MSDM own-key restore:* paste your own product key and BCF writes it into
+  the MSDM table only when a readable ASCII slot already exists, repairing
+  the ACPI checksum byte; when only the raw binary key field exists it
+  explains that plainly instead of guessing an encoding.
+- *Fix:* the shared LZMA1 decoder chose its distance-slot model from the
+  length *including* the 2-byte minimum match length; corrected to the raw
+  decoded length. Streams with short matches (valid LZMA2/XZ test vectors)
+  that previously failed or decoded wrong now decode correctly; all
+  existing firmware tests still pass.
+- *Skipped, deliberately (L4 "disable onboard RAM"):* no public,
+  documented, safe mechanism was found in this pass — RAM-down/disabled-RAM
+  behaviour is board- and strap-specific vendor service territory, and
+  inventing a patch risks unbootable machines. Skipped rather than guessed;
+  revisit only with a documented mechanism.
+- Detected-but-not-decoded in this pass, with reasons: Phoenix TDK module
+  packing and Award CBROM/MODBIN containers (packed, not publicly laid out
+  enough to decode safely); HP EVSA contents (undocumented layout — location
+  only); `$FTBL`/`$BPDT` contents (signature positions only); LZMA2 chunks
+  that continue LZMA state without a reset, and XZ blocks using non-LZMA2
+  filters or unsupported check types (honest per-chunk errors); inner
+  payloads of the Toshiba/VAIO/Panasonic/Fujitsu markers when no firmware
+  validates inside and no cabinet is present (compressed sub-format).
+- Tests: 127 unit tests (up from 100). New: PBZX plain/XZ-uncompressed/
+  XZ-LZMA/raw-LZMA round-trips and hostile-input cases, OROM scan/checksum/
+  truncation, ME marketing labels + external DB parsing + `$FPT` bounds,
+  MSDM setter accept/refuse cases, EVSA truncation, Phoenix/Award/Gigabyte
+  marker detection, protection-detection content, online-settings defaults
+  (master OFF), and a disabled-download test proving no file is created
+  (and no network attempt made) while online features are off.
 
 ## 1.2.0 — the any-BIOS edition
 

@@ -37,7 +37,7 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 | Opaque operations | **Plain-language explanations** for every finding |
 | Limited device support | **81 machine families** across 32 vendors, incl. 2025 HP/Dell/Lenovo lines |
 | No chip database | **58 SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
-| Licence keys / paid tiers | **Completely free, MIT licensed** — no keys, no telemetry, no accounts |
+| Licence keys / paid tiers | **Completely free, MIT licensed** — no keys, no accounts, no tracking (the optional update check is disclosed under [Safety](#updates-and-privacy)) |
 | Single-purpose | **Unified toolkit**: inspect, extract, compare, repair, learn |
 
 **Core principle:** *Everything is read-only toward hardware.* BCF never talks to a chip, never writes to a running machine. It reads files you choose and writes new files you name. You stay in control.
@@ -46,18 +46,18 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 
 ## 📥 Downloads
 
-### Latest Release: `v1.2.0` — The Any-BIOS Edition
+### Latest Release: `v1.3.0` — 2026 HP/Dell/Lenovo + CSME upgrade
 
 | Platform | One-click download | Also available | Notes |
 |----------|--------------------|----------------|-------|
-| **Windows 10/11** (x64) | 📦 [`bcf-1.2.0-windows-x64-setup.exe`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64-setup.exe) — installer, double-click to install | [`bcf-1.2.0-windows-x64.exe`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64.exe) (portable, double-click to run) · [`bcf-1.2.0-windows-x64.zip`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-windows-x64.zip) | Per-user install (no admin), Start Menu + uninstall entry. Portable exe needs nothing at all. |
-| **macOS 11+** (Universal) | 💿 [`bcf-1.2.0-macos.dmg`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-macos.dmg) — disk image, double-click and drag to Applications | [`bcf-1.2.0-macos-universal.zip`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-macos-universal.zip) (contains `BCF.app`) | One universal binary: Intel + Apple Silicon. |
-| **Linux** (x86_64) | 🐧 [`bcf-1.2.0-linux-x64.AppImage`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-linux-x64.AppImage) — `chmod +x` once, then double-click | [`bcf-1.2.0-linux-x64.tar.gz`](https://github.com/mohaaw/bcf/releases/download/v1.2.0/bcf-1.2.0-linux-x64.tar.gz) | AppImage bundles the X11/Wayland libraries; only a GPU/OpenGL driver is taken from the host. No install, no root. |
+| **Windows 10/11** (x64) | 📦 [`bcf-1.3.0-windows-x64-setup.exe`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64-setup.exe) — installer, double-click to install | [`bcf-1.3.0-windows-x64.exe`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64.exe) (portable, double-click to run) · [`bcf-1.3.0-windows-x64.zip`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64.zip) | Per-user install (no admin), Start Menu + uninstall entry. Portable exe needs nothing at all. |
+| **macOS 11+** (Universal) | 💿 [`bcf-1.3.0-macos.dmg`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-macos.dmg) — disk image, double-click and drag to Applications | [`bcf-1.3.0-macos-universal.zip`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-macos-universal.zip) (contains `BCF.app`) | One universal binary: Intel + Apple Silicon. |
+| **Linux** (x86_64) | 🐧 [`bcf-1.3.0-linux-x64.AppImage`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-linux-x64.AppImage) — `chmod +x` once, then double-click | [`bcf-1.3.0-linux-x64.tar.gz`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-linux-x64.tar.gz) | AppImage bundles the X11/Wayland libraries; only a GPU/OpenGL driver is taken from the host. No install, no root. |
 
 > **Verify your download:** Check the `SHA256SUMS.txt` file attached to each release.
 > ```sh
 > sha256sum -c SHA256SUMS.txt  # Linux/macOS
-> Get-FileHash bcf-1.2.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
+> Get-FileHash bcf-1.3.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
 > ```
 
 ### ⚠️ Unsigned Builds — What to Expect
@@ -82,6 +82,7 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Hidden update layers:** Management Engine / TXE firmware version and Intel microcode updates (revision, date, signature)
 - **CSME manifest decoding:** exact version, build date, SVN, SKU (CON/COR/SLM/CHR) and platform from the `$MN2` manifest for ME/CSME 11–21
 - **Protection detection:** HP Sure Start, Endpoint Security Controller, HP BID, Absolute Computrace, Boot Guard and AMI BIOS Guard (PFAT) markers — with a clear "protected platform" warning before you edit
+- **Lock detection report (detection only):** stored-password variable *names* (values never read), Absolute/Computrace and HP SWAT-related strings, Chromebook enrollment indicators and Apple Activation Lock-related strings — each with the legitimate owner-recovery route. BCF never generates codes or removes/bypasses any lock
 - **FIT table reading:** microcode, startup ACM, Key/Boot Policy Manifest entries and descriptor protected ranges — "what will the hardware refuse?"
 - **String extraction:** Readable text with byte offsets (serials, versions, vendor strings)
 - **Checksums:** SHA-256, CRC32, Adler-32, plus firmware-volume checksums
@@ -96,7 +97,7 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Lenovo:** InnoSetup/Insyde wrapper detection with static payload scan; fwupd/LVFS `.cab` cabinets unpack to signed capsules
 - **AMI PFAT (BIOS Guard):** component extraction bounded to the descriptor BIOS-region size, nested PFAT and trailing OEM data — with a warning that merged components are not automatically a flashable image. BIOS Guard script components get a read-only opcode/parameter listing (raw hex + an honest note when a script does not decode)
 - **Toshiba / Sony VAIO / Panasonic / Fujitsu:** COM-style and SFX/UPC-style update packages and Sony VAIO Package Manager containers are detected statically, sized by inner descriptor/volume validation, with honest "unsupported sub-format" notes where the payload is compressed
-- **Apple IM4P:** payloads split out by their IM4P header as named blobs; PBZX-compressed streams are detected and reported (no PBZX decoder is bundled)
+- **Apple IM4P/PBZX:** IM4P payloads split out by their header as named blobs that open in the Inspector; PBZX streams are decoded (plain, XZ/LZMA2 and raw-LZMA chunks) and the decoded payload saves/opens as a candidate
 
 ### ⚖️ Compare & Report
 - **Byte-level comparison** of two images with region-aware difference map
@@ -144,6 +145,8 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Full-window drag-and-drop** — drop any file to open
 - **Light/dark theme, text scaling, reduced motion** — saved locally
 - **Built-in file browser** on every open/save — no path typing
+- **Update checker** — a quiet notify-only check for a newer GitHub release (dismissible banner, manual check in Settings/About), with optional checksum-verified automatic install on Windows portable / Linux AppImage builds; macOS stays notify-only. See [Updates and privacy](#updates-and-privacy)
+- **Downloads tab (opt-in, off by default)** — vendor support-page links (HP SoftPaq, Dell, Lenovo, Samsung, Apple), Microsoft Update Catalog search page, and a direct-download manager with progress and SHA-256, plus an optional folder watcher that politely offers to open new firmware-like files. **Online features are off until you turn them on in Settings; while off, BCF makes zero network calls**
 
 ---
 
@@ -287,7 +290,7 @@ source "$HOME/.cargo/env"
 # 4. Build release
 cargo build --release
 
-# 5. Run tests (90 unit tests)
+# 5. Run tests (127 unit tests)
 cargo test
 
 # 6. Run
@@ -315,6 +318,12 @@ cargo test
 | **Proprietary packages** | Compressed/encrypted OEM containers may need vendor extractor. Stock Builder covers common formats. |
 | **No vendor blobs** | BCF ships **zero** vendor firmware, keys, logos, or private region libraries. You supply files. |
 
+### Updates and privacy
+- **Online features are off by default (master toggle):** Settings → *Online features* defaults to **off**, and while it is off BCF makes **zero network calls** — no update check, no downloads, no folder-watching traffic. The update check additionally requires its own toggle below. When online features are on, BCF contacts only `api.github.com` (update check), the vendor support/download hosts for pages and links **you** start (HP, Dell, Lenovo, Samsung, Apple), the Microsoft Update Catalog *search page* in your browser, and any `https://` link you paste into the Downloads tab yourself.
+- **Update check, notify-only:** with both toggles on, *Check for updates on startup* sends **one request** to `https://api.github.com/repos/mohaaw/bcf/releases/latest` on startup, at most once in any 24 hours (after a successful check). Like any web request it tells GitHub your IP address and a `BCF/<version>` user-agent — nothing else. No firmware file, serial number or usage data is ever sent. If a newer release exists you get a small dismissible banner; **nothing is downloaded automatically**.
+- **Automatic install is off by default** and opt-in in Settings. When on, BCF downloads only the portable Windows exe (`bcf-<ver>-windows-x64.exe`) or the Linux AppImage, verifies it against the release's `SHA256SUMS.txt`, and only then replaces the running file and restarts. A checksum mismatch aborts and installs nothing. macOS is notify-only, setup installers / MSI / DMG contents are never run automatically, and nothing ever elevates privileges.
+- **Off means off:** with the master toggle off (the default), the *Check for updates* buttons in Settings and About (and the Ctrl+K palette) explain that online features are off instead of contacting anyone, and the Downloads tab shows its disabled state.
+
 ### Legal & Ethical
 - Use **only on hardware you own or are authorised to service**
 - Firmware dumps contain PII: serials, UUIDs, Windows keys, MAC addresses — **blank identity fields before sharing**
@@ -328,6 +337,9 @@ cargo test
 - [ ] Flatpak / Snap / AppImage
 - [x] More vendor package formats (Dell HDR/PFS, HP SoftPaq/@AMI, PFAT, MSZIP cabinets)
 - [x] Intel CSME manifest parsing (generations 11–21)
+- [x] Apple PBZX decoding (plain / XZ-LZMA2 / raw LZMA chunks)
+- [x] Opt-in downloads + vendor pages (default off, master toggle)
+- [x] PCI option-ROM scan, CSE module extraction, lock-detection report
 - [ ] AMD PSP region parsing
 - [ ] CLI mode (`bcf analyze|compare|extract|stock --json`)
 - [ ] Plugin API for custom region handlers

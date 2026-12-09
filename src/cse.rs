@@ -404,6 +404,281 @@ pub fn service_guidance(major: Option<u32>, version: &str, protected: bool) -> V
     out
 }
 
+// ---------------------------------------------------------------------------
+// Marketing-name knowledge base (Sprint J1) + optional external JSON database
+// (Sprint H4). Built-in entries are limited to mappings that are publicly
+// documented; everything else displays the raw tuple fields. An optional
+// user-supplied JSON database in the BCF config folder (`cse-db.json`)
+// overrides/adds entries — BCF ships no hosted database URL.
+// ---------------------------------------------------------------------------
+
+/// One entry from the optional external ME database file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CseDbEntry {
+    pub tuple: String,
+    pub name: String,
+    pub notes: String,
+}
+
+/// Conservative built-in marketing names. Only mappings documented in
+/// public sources are claimed; generation-era labels for CSME 18–21 are
+/// deliberately collective ("Arrow/Meteor/Lunar Lake era") because the
+/// exact per-chipset assignment varies by SKU and is not claimed here.
+pub fn builtin_marketing_name(
+    major: u16,
+    _minor: u16,
+    _sku: Option<&str>,
+    platform: Option<&str>,
+) -> Option<String> {
+    match (major, platform) {
+        (16, Some("LP")) => {
+            Some("Alder Lake / Raptor Lake P-series (CSME 16.1 LP family)".to_string())
+        }
+        (16, Some("H")) => Some("Alder Lake / Raptor Lake H-series (CSME 16 H family)".to_string()),
+        (18..=21, _) => Some(format!(
+            "Arrow / Meteor / Lunar Lake era (CSME {major}; exact platform not claimed)"
+        )),
+        _ => None,
+    }
+}
+
+impl CseManifest {
+    /// Tuple keys tried against the external database, most specific first.
+    pub fn tuple_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if let (Some(sku), Some(p)) = (&self.sku, &self.platform) {
+            keys.push(format!("{}.{}_{}_{}", self.major, self.minor, sku, p));
+            keys.push(format!("{}_{}_{}", self.major, sku, p));
+        }
+        if let Some(sku) = &self.sku {
+            keys.push(format!("{}.{}_{}", self.major, self.minor, sku));
+        }
+        keys.push(format!("{}.{}", self.major, self.minor));
+        keys.push(format!("{}", self.major));
+        keys
+    }
+
+    /// Marketing label: external database first, then the built-in table,
+    /// then the raw tuple fields (never a guessed name).
+    pub fn marketing_label(&self, db: &[CseDbEntry]) -> String {
+        for key in self.tuple_keys() {
+            if let Some(e) = db.iter().find(|e| e.tuple.eq_ignore_ascii_case(&key)) {
+                return if e.notes.trim().is_empty() {
+                    e.name.clone()
+                } else {
+                    format!("{} — {}", e.name, e.notes)
+                };
+            }
+        }
+        if let Some(name) = builtin_marketing_name(
+            self.major,
+            self.minor,
+            self.sku.as_deref(),
+            self.platform.as_deref(),
+        ) {
+            return name;
+        }
+        format!(
+            "CSME {} SKU {} platform {} (no marketing-name mapping known)",
+            self.version(),
+            self.sku.as_deref().unwrap_or("unknown"),
+            self.platform.as_deref().unwrap_or("unknown")
+        )
+    }
+}
+
+/// Extract a JSON string value after `"key"` within `text[from..]`.
+/// Handles the `\"`, `\\`, `\/`, `\n`, `\t` escapes a hand-written database
+/// plausibly uses; anything else is returned as-is.
+fn json_string_after(text: &str, from: usize, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let at = text.get(from..)?.find(&needle)? + from + needle.len();
+    let rest = &text[at..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => return None,
+            },
+            _ => out.push(c),
+        }
+        if out.len() > 512 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Parse an external ME database (format in the module docs / README):
+/// either `{"entries":[{"tuple":"16.1_COR_LP","name":"...","notes":"..."}]}`
+/// or a map `{"16.1_COR_LP":{"name":"...","notes":"..."}}`. Malformed
+/// entries are skipped; an empty result means "no usable database".
+pub fn parse_external_db(text: &str) -> Vec<CseDbEntry> {
+    let mut out: Vec<CseDbEntry> = Vec::new();
+    // Array form: entries carrying an explicit "tuple" key.
+    let mut from = 0usize;
+    while let Some(rel) = text.get(from..).and_then(|t| t.find("\"tuple\"")) {
+        let at = from + rel;
+        if let (Some(tuple), Some(name)) = (
+            json_string_after(text, at, "tuple"),
+            json_string_after(text, at, "name"),
+        ) {
+            let notes = json_string_after(text, at, "notes")
+                .or_else(|| json_string_after(text, at, "note"))
+                .unwrap_or_default();
+            if !out.iter().any(|e| e.tuple == tuple) {
+                out.push(CseDbEntry { tuple, name, notes });
+            }
+        }
+        from = at + 7;
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // Map form: "KEY": {"name": ..., "notes": ...}
+    let mut from = 0usize;
+    while let Some(rel) = text
+        .get(from..)
+        .and_then(|t| t.find("\": {").or_else(|| t.find("\":{")))
+    {
+        let key_start = text[..from + rel].rfind('"');
+        let _ = key_start;
+        // Recover the key by scanning back to its opening quote.
+        let seg_start = from;
+        if let Some(open) = text[seg_start..from + rel].rfind('"') {
+            let open = seg_start + open;
+            if let Some(key) = text.get(open + 1..from + rel) {
+                let key = key.trim().to_string();
+                if !key.is_empty() && key.len() <= 64 {
+                    if let Some(name) = json_string_after(text, from + rel, "name") {
+                        let notes = json_string_after(text, from + rel, "notes")
+                            .or_else(|| json_string_after(text, from + rel, "note"))
+                            .unwrap_or_default();
+                        if !out.iter().any(|e| e.tuple == key) {
+                            out.push(CseDbEntry {
+                                tuple: key,
+                                name,
+                                notes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        from += rel + 3;
+    }
+    out
+}
+
+/// Path of the optional external database: `cse-db.json` beside the other
+/// BCF settings files.
+pub fn external_db_path() -> Option<std::path::PathBuf> {
+    crate::ui_kit::config_path().map(|p| {
+        p.parent()
+            .map(|d| d.join("cse-db.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("cse-db.json"))
+    })
+}
+
+/// Load the external database if the user placed one; returns the entries
+/// plus the path they came from (None path = nothing loaded).
+pub fn load_external_db() -> (Vec<CseDbEntry>, Option<std::path::PathBuf>) {
+    let Some(path) = external_db_path() else {
+        return (Vec::new(), None);
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => (parse_external_db(&text), Some(path)),
+        Err(_) => (Vec::new(), None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CSE module unpacking (Sprint J2, read-only extraction support): the $FPT
+// partition entries inside an ME/CSME region, listed with absolute offsets.
+// LT/FTBL-style layout signatures are reported by position only — their
+// contents are not decoded here.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CseModule {
+    pub name: String,
+    pub owner: String,
+    /// Absolute offset (base + entry offset).
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// Parse `$FPT` entries from ME-region bytes. Entries whose bounds fall
+/// outside `data` are skipped. `base` is the absolute offset of `data[0]`.
+pub fn list_modules(data: &[u8], base: usize) -> Vec<CseModule> {
+    let mut out = Vec::new();
+    for fpt in find_all(data, b"$FPT") {
+        let num = rd_u32(data, fpt + 4).unwrap_or(0).min(64) as usize;
+        for i in 0..num {
+            let at = fpt + 0x20 + i * 0x20;
+            if at + 0x10 > data.len() {
+                break;
+            }
+            let name: String = data[at..at + 4]
+                .iter()
+                .take_while(|b| (0x20..=0x7Eu8).contains(b))
+                .map(|b| *b as char)
+                .collect();
+            let owner: String = data[at + 4..at + 8]
+                .iter()
+                .take_while(|b| (0x20..=0x7Eu8).contains(b))
+                .map(|b| *b as char)
+                .collect();
+            let off = rd_u32(data, at + 8).unwrap_or(0) as usize;
+            let len = rd_u32(data, at + 12).unwrap_or(0) as usize;
+            if name.is_empty()
+                || len == 0
+                || off.checked_add(len).map(|e| e > data.len()).unwrap_or(true)
+            {
+                continue;
+            }
+            out.push(CseModule {
+                name,
+                owner,
+                offset: base + off,
+                len,
+            });
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// Layout-table-like signatures (`$FTBL`, `$BPDT`) found in the bytes,
+/// reported by position only; their contents are not decoded.
+pub fn layout_signatures(data: &[u8], base: usize) -> Vec<(usize, &'static str)> {
+    let mut out = Vec::new();
+    for sig in [&b"$FTBL"[..], &b"$BPDT"[..]] {
+        for at in find_all(data, sig) {
+            out.push((
+                base + at,
+                if sig == b"$FTBL" {
+                    "$FTBL file-table signature (contents not decoded)"
+                } else {
+                    "$BPDT table signature (contents not decoded)"
+                },
+            ));
+        }
+    }
+    out.sort();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +759,84 @@ mod tests {
         assert!(v11.iter().any(|s| s.contains("HAP")));
         assert_eq!(major_of("18.2.1.100_CON_H"), Some(18));
         assert_eq!(major_of("not a version"), None);
+    }
+
+    #[test]
+    fn marketing_names_are_conservative_and_db_overrides() {
+        let mut m = CseManifest {
+            offset: 0,
+            major: 16,
+            minor: 1,
+            hotfix: 30,
+            build: 2264,
+            size_bytes: 0,
+            svn: 0,
+            header_version: 0,
+            pv_bit: true,
+            date: None,
+            sku: Some("COR".to_string()),
+            platform: Some("LP".to_string()),
+            long_token: None,
+        };
+        assert!(m.marketing_label(&[]).contains("Alder Lake"));
+        // Unknown generation stays raw, never guessed.
+        m.major = 14;
+        m.platform = Some("H".to_string());
+        let raw = m.marketing_label(&[]);
+        assert!(raw.contains("no marketing-name mapping known"), "{raw}");
+        // External DB wins over the built-in table.
+        m.major = 16;
+        m.platform = Some("LP".to_string());
+        let db = vec![CseDbEntry {
+            tuple: "16.1_COR_LP".to_string(),
+            name: "User-supplied name".to_string(),
+            notes: "from my lab notebook".to_string(),
+        }];
+        let labelled = m.marketing_label(&db);
+        assert!(labelled.contains("User-supplied name"), "{labelled}");
+        assert!(labelled.contains("lab notebook"), "{labelled}");
+    }
+
+    #[test]
+    fn external_db_parses_array_and_map_forms() {
+        let arr = r#"{"entries":[{"tuple":"16.1_COR_LP","name":"My Platform","notes":"n1"},{"tuple":"18","name":"Era"}]}"#;
+        let db = parse_external_db(arr);
+        assert_eq!(db.len(), 2);
+        assert_eq!(db[0].name, "My Platform");
+        assert_eq!(db[0].notes, "n1");
+        assert_eq!(db[1].tuple, "18");
+        let map = r#"{"17.0_CON_H": {"name": "Mapped", "notes": "m1"}}"#;
+        let db = parse_external_db(map);
+        assert_eq!(db.len(), 1);
+        assert_eq!(db[0].tuple, "17.0_CON_H");
+        assert_eq!(db[0].name, "Mapped");
+    }
+
+    #[test]
+    fn fpt_module_listing_is_bounds_checked() {
+        let mut d = vec![0u8; 0x2000];
+        let fpt = 0x100usize;
+        d[fpt..fpt + 4].copy_from_slice(b"$FPT");
+        d[fpt + 4..fpt + 8].copy_from_slice(&2u32.to_le_bytes()); // 2 entries
+                                                                  // Entry 0: FTPR at region offset 0x1000, len 0x400.
+        let e = fpt + 0x20;
+        d[e..e + 4].copy_from_slice(b"FTPR");
+        d[e + 4..e + 8].copy_from_slice(b"BIOS");
+        d[e + 8..e + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        d[e + 12..e + 16].copy_from_slice(&0x400u32.to_le_bytes());
+        // Entry 1: claims bytes past the end — must be skipped.
+        let e = e + 0x20;
+        d[e..e + 4].copy_from_slice(b"EVIL");
+        d[e + 4..e + 8].copy_from_slice(b"BIOS");
+        d[e + 8..e + 12].copy_from_slice(&0x1800u32.to_le_bytes());
+        d[e + 12..e + 16].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        let modules = list_modules(&d, 0x8000);
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].name, "FTPR");
+        assert_eq!(modules[0].offset, 0x8000 + 0x1000);
+        assert_eq!(modules[0].len, 0x400);
+        // Truncated input must not panic.
+        assert!(list_modules(&d[..0x104], 0).is_empty());
+        assert!(layout_signatures(&d[..16], 0).is_empty());
     }
 }

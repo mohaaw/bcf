@@ -1,6 +1,6 @@
 [package]
 name = "bcf"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "BCF — BIOS Creator and Fixer: an open-source, free firmware toolkit for Windows, macOS and Linux"
 license = "MIT"
@@ -36,6 +36,11 @@ eframe = { version = "0.33.3", default-features = false, features = ["default_fo
 # Pure-Rust DEFLATE/zlib decoding for MS-ZIP cabinets (HP ROM.CAB, fwupd .cab)
 # and zlib-compressed Dell PFS sub-volumes. Offline only: no network features.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Small pure-Rust HTTPS client, used only by the update manager (src/updater.rs)
+# for the GitHub release check and the optional verified download. rustls only:
+# no native-tls, no cookies/gzip/proxies, and no JSON feature (the tiny release
+# parser in updater.rs is hand-written so serde_json stays out of the tree).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.release]
 opt-level = 2

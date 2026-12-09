@@ -961,9 +961,9 @@ const LZMA_ALIGN_BITS: u32 = 4;
 const LZMA_MATCH_MIN_LEN: u32 = 2;
 const LZMA_MAX_OUTPUT: usize = 64 * 1024 * 1024;
 
-/// Expand a UEFI LZMA section: 5 property bytes, 8 bytes of uncompressed size
+/// Expand a UEFI LZMA section: 1 property byte, 8 bytes of uncompressed size
 /// (little-endian), then the raw LZMA stream.
-fn lzma_expand(payload: &[u8], expected: usize) -> Option<Vec<u8>> {
+pub fn lzma_expand(payload: &[u8], expected: usize) -> Option<Vec<u8>> {
     if payload.len() < 14 || expected == 0 || expected > LZMA_MAX_OUTPUT {
         return None;
     }
@@ -977,6 +977,33 @@ fn lzma_expand(payload: &[u8], expected: usize) -> Option<Vec<u8>> {
         expected
     };
     lzma_decode(props, size, &payload[9..])
+}
+
+/// Decode a raw LZMA1 stream (no header) with a known properties byte and
+/// output size. Used by the PBZX decoder for LZMA/LZMA2 chunk payloads.
+#[allow(dead_code)] // the PBZX path uses the dictionary variant below
+pub fn lzma1_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
+    lzma_decode(props, out_size, data)
+}
+
+/// Decode a classic `.lzma` "alone" stream: 1 property byte, 4 dictionary-size
+/// bytes, 8 bytes of uncompressed size (little-endian, or all-ones for
+/// unknown), then the raw stream. `expected` is used when the header size is
+/// unknown or zero. Returns None on any inconsistency; never panics.
+pub fn lzma_alone_decode(payload: &[u8], expected: usize) -> Option<Vec<u8>> {
+    if payload.len() < 13 {
+        return None;
+    }
+    let declared = u64::from_le_bytes(payload[5..13].try_into().ok()?);
+    let size = if declared > 0 && declared != u64::MAX && (declared as usize) <= LZMA_MAX_OUTPUT {
+        declared as usize
+    } else {
+        expected
+    };
+    if size == 0 || size > LZMA_MAX_OUTPUT {
+        return None;
+    }
+    lzma_decode(payload[0], size, &payload[13..])
 }
 
 struct RangeDecoder<'a> {
@@ -1091,6 +1118,19 @@ impl LenDecoder {
 }
 
 fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
+    lzma_decode_inner(props, out_size, data, &[])
+}
+
+/// LZMA1 decode where matches may reference a preceding dictionary (the
+/// previous output). `out_size` is only this chunk's own output; the returned
+/// vector contains just the new bytes. Position state counts from the start
+/// of this chunk, matching LZMA2 state-reset chunks; with an empty dictionary
+/// this is exactly a plain LZMA1 stream.
+pub fn lzma1_decode_dict(props: u8, out_size: usize, data: &[u8], dict: &[u8]) -> Option<Vec<u8>> {
+    lzma_decode_inner(props, out_size, data, dict)
+}
+
+fn lzma_decode_inner(props: u8, out_size: usize, data: &[u8], dict: &[u8]) -> Option<Vec<u8>> {
     let props = props as u32;
     if props >= 9 * 5 * 5 || out_size > LZMA_MAX_OUTPUT {
         return None;
@@ -1103,7 +1143,12 @@ fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
     let literal_states = 0x300usize << (lc + lp);
 
     let mut rc = RangeDecoder::new(data)?;
-    let mut out: Vec<u8> = Vec::with_capacity(out_size.min(4 * 1024 * 1024));
+    // History buffer: dictionary bytes first, then this chunk's output.
+    // `made` counts only this chunk's bytes, which drives position state.
+    let dict_len = dict.len().min(LZMA_MAX_OUTPUT);
+    let mut out: Vec<u8> = Vec::with_capacity(dict_len + out_size.min(4 * 1024 * 1024));
+    out.extend_from_slice(&dict[..dict_len]);
+    let target = dict_len + out_size;
     let mut state = 0usize;
     let mut reps = [0u32; 4];
     let mut is_match = [0x400u16; LZMA_NUM_STATES * (1 << LZMA_POS_BITS_MAX)];
@@ -1121,12 +1166,13 @@ fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
     let mut literal = vec![0x400u16; literal_states];
     let pos_mask = pos_states - 1;
 
-    while out.len() < out_size {
-        let pos_state = out.len() & pos_mask;
+    while out.len() < target {
+        let made = out.len() - dict_len;
+        let pos_state = made & pos_mask;
         if rc.bit(&mut is_match[state * (1 << LZMA_POS_BITS_MAX) + pos_state]) == 0 {
             // Literal byte.
             let prev = out.last().copied().unwrap_or(0) as usize;
-            let lit_state = ((out.len() & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc));
+            let lit_state = ((made & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc));
             let base = 0x300 * lit_state;
             let mut symbol = 1usize;
             if state >= 7 {
@@ -1158,10 +1204,13 @@ fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
 
         let len;
         if rc.bit(&mut is_rep[state]) == 0 {
-            // A normal match: length, then distance.
-            len = len_decoder.decode(pos_state, &mut rc) + LZMA_MATCH_MIN_LEN;
+            // A normal match: length, then distance. The distance-slot
+            // model is selected by the raw decoded length value (before
+            // adding the minimum match length), capped at 3.
+            let raw_len = len_decoder.decode(pos_state, &mut rc);
+            len = raw_len + LZMA_MATCH_MIN_LEN;
             state = if state < 7 { 7 } else { 10 };
-            let len_state = (len as usize).min(LZMA_LEN_TO_POS_STATES - 1);
+            let len_state = (raw_len as usize).min(LZMA_LEN_TO_POS_STATES - 1);
             let slot = bit_tree(&mut pos_slot[len_state], 6, &mut rc);
             let dist = if slot < 4 {
                 slot
@@ -1219,12 +1268,12 @@ fn lzma_decode(props: u8, out_size: usize, data: &[u8]) -> Option<Vec<u8>> {
         for _ in 0..len {
             let byte = out[out.len() - dist];
             out.push(byte);
-            if out.len() >= out_size {
+            if out.len() >= target {
                 break;
             }
         }
     }
-    Some(out)
+    Some(out.split_off(dict_len))
 }
 
 pub fn ffs_type_name(t: u8) -> &'static str {

@@ -37,6 +37,26 @@ pub fn image_report(img: &FirmwareImage) -> String {
             img.protections.join(", ")
         ));
     }
+    let vendor_rows = crate::protect::vendor_info_rows(img);
+    if !vendor_rows.is_empty() {
+        s.push_str("\n## Vendor BIOS info\n\n| Item | Evidence |\n|---|---|\n");
+        for (k, v) in &vendor_rows {
+            s.push_str(&format!("| {} | {} |\n", k, v.replace('|', "/")));
+        }
+        s.push('\n');
+    }
+    let findings = crate::protect::detect(img);
+    if !findings.is_empty() {
+        s.push_str("## Lock and protection detection (detection only)\n\n");
+        s.push_str("BCF reports presence and the legitimate owner-recovery route. It does not read secret values, generate codes, or remove locks, enrollment or persistence modules.\n\n");
+        for f in &findings {
+            s.push_str(&format!(
+                "- **{}** — {}.\n  What this means: {}\n  {}\n",
+                f.title, f.evidence, f.explanation, f.recovery
+            ));
+        }
+        s.push('\n');
+    }
     if !img.microcodes.is_empty() {
         s.push_str(&format!(
             "- Intel microcode updates: {} (newest {})\n",

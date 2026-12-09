@@ -115,14 +115,23 @@ fn descriptor_blob(data: &[u8], start: usize) -> Option<Blob> {
     if end < 0x1000 || start + end > data.len() {
         return None;
     }
+    // ASUS CAP files carry a 2 KiB header before the capsule/descriptor
+    // payload; when the descriptor starts exactly at 0x800, say so (the
+    // blob above already starts at the payload, header stripped).
+    let asus_note = if start == 0x800 {
+        " · preceded by a 2 KiB header (ASUS CAP-style) — payload starts at 0x800, header not included"
+    } else {
+        ""
+    };
     Some(Blob {
         offset: start,
         len: end,
         kind: "Intel descriptor image".to_string(),
         detail: format!(
-            "{} mapped region(s), {}",
+            "{} mapped region(s), {}{}",
             regions.len(),
-            firmware::format_size(end)
+            firmware::format_size(end),
+            asus_note
         ),
     })
 }
@@ -191,12 +200,49 @@ fn capsule_blob(data: &[u8], at: usize) -> Option<Blob> {
         len: image,
         kind: "UEFI capsule".to_string(),
         detail: format!(
-            "header {} B, total {}, GUID {}",
+            "header {} B, total {}, GUID {} · {}",
             header,
             firmware::format_size(image),
-            guid_text(&data[at..at + 16])
+            guid_text(&data[at..at + 16]),
+            capsule_payload_note(data, at, header, image)
         ),
     })
+}
+
+/// Is this capsule a full flash image (with its own flash descriptor) or
+/// a BIOS-region-only payload? Decided by validating the descriptor
+/// inside the capsule payload (FLMAP/FLCOMP region sizes), not by the
+/// capsule's total size — the classic over-long/under-long candidate bug.
+fn capsule_payload_note(data: &[u8], at: usize, header: usize, image: usize) -> String {
+    let start = at + header;
+    let end = (at + image).min(data.len());
+    if start >= end {
+        return "empty payload".to_string();
+    }
+    let payload = &data[start..end];
+    for sig in find_all(payload, &DESC_SIG) {
+        if sig < 0x10 {
+            continue;
+        }
+        let dstart = sig - 0x10;
+        let regions = firmware::region_map(&payload[dstart..]);
+        if regions.is_empty() {
+            continue;
+        }
+        let total: usize = regions.iter().map(|r| r.end).max().unwrap_or(0);
+        if total >= 0x1000 && dstart + total <= payload.len() {
+            return format!(
+                "full flash image inside (flash descriptor maps {} at payload+0x{dstart:X})",
+                firmware::format_size(total)
+            );
+        }
+    }
+    if payload.len() >= 0x2C && &payload[0x28..0x2C] == b"_FVH" {
+        return "BIOS-region-only payload (firmware volume at payload start, no flash descriptor — sized by the capsule header, not by chip size)"
+            .to_string();
+    }
+    "payload layout not classified further (no validated flash descriptor or leading firmware volume found)"
+        .to_string()
 }
 
 fn guid_text(g: &[u8]) -> String {
@@ -802,6 +848,10 @@ fn vendor_marker_blobs(data: &[u8], markers: &[&[u8]], kind: &str, blurb: &str) 
             format!(
                 "{blurb} Payload sized to the next marker or descriptor bound; inner descriptor/volume/capsule candidates inside it are listed separately. Nothing was executed."
             )
+        } else if !find_all(&data[start..end], b"MSCF").is_empty() {
+            format!(
+                "{blurb} Container marker detected; no descriptor, firmware volume or capsule validated inside it, but a Microsoft cabinet was found in this span — unpack it from its cabinet candidate above (MSZIP/stored cabinets decode offline). The rest of the inner payload (other sub-format) is unsupported here. Nothing was executed."
+            )
         } else {
             format!(
                 "{blurb} Container marker detected, but no descriptor, firmware volume or capsule validated inside it — the inner payload is compressed or in another sub-format (unsupported here) and was not decoded. Nothing was executed."
@@ -817,41 +867,87 @@ fn vendor_marker_blobs(data: &[u8], markers: &[&[u8]], kind: &str, blurb: &str) 
     out
 }
 
-/// Sony VAIO Package Manager containers: a `VAIO` marker with
-/// `Package Manager` in the same neighbourhood, sized like the other
-/// vendor markers above.
-fn sony_vaio_blobs(data: &[u8]) -> Vec<Blob> {
+/// Paired-marker package detection: a primary vendor marker with one of
+/// the secondary markers nearby, sized to the next marker/descriptor
+/// bound like `vendor_marker_blobs`. When `require_mz` is set the
+/// package must start at an `MZ` executable header, which keeps plain
+/// identity strings in a raw dump from being offered as packages.
+fn paired_marker_blobs(
+    data: &[u8],
+    primary: &[u8],
+    secondaries: &[&[u8]],
+    kind: &str,
+    blurb: &str,
+    require_mz: bool,
+) -> Vec<Blob> {
     let mut out = Vec::new();
-    for at in find_all(data, b"VAIO") {
+    let hits = find_all(data, primary);
+    for &at in &hits {
         let lo = at.saturating_sub(0x2000);
         let hi = (at + 0x2000).min(data.len());
-        if find_all(&data[lo..hi], b"Package Manager").is_empty()
-            && find_all(&data[lo..hi], b"VAIO Package Manager").is_empty()
-        {
+        let window = &data[lo..hi];
+        if !secondaries.iter().any(|s| !find_all(window, s).is_empty()) {
             continue;
         }
         let start = mz_start_before(data, at, 0x4000);
+        if require_mz && data.get(start..start + 2) != Some(&b"MZ"[..]) {
+            continue;
+        }
         let mut end = data.len();
         if let Some(bound) = descriptor_bound_end(data, at) {
             end = end.min(bound);
+        }
+        if let Some(next) = hits.iter().find(|h| **h > at) {
+            end = end.min(*next);
         }
         let len = end.saturating_sub(start);
         if len < 0x400 {
             continue;
         }
         let detail = if slice_has_firmware(data, start, end) {
-            "Sony VAIO Package Manager container detected statically; inner firmware candidates are listed separately. Nothing was executed."
+            format!(
+                "{blurb} Detected statically; inner firmware candidates are listed separately. Nothing was executed."
+            )
         } else {
-            "Sony VAIO Package Manager container detected statically, but no descriptor, firmware volume or capsule validated inside — the inner payload sub-format is unsupported here and was not decoded. Nothing was executed."
+            format!(
+                "{blurb} Detected statically, but no descriptor, firmware volume or capsule validated inside — the inner payload sub-format is unsupported here and was not decoded. Nothing was executed."
+            )
         };
         out.push(Blob {
             offset: start,
             len,
-            kind: "Sony VAIO package (Package Manager container)".to_string(),
-            detail: detail.to_string(),
+            kind: kind.to_string(),
+            detail,
         });
     }
     out
+}
+
+/// Sony VAIO Package Manager containers: a `VAIO` marker with
+/// `Package Manager` in the same neighbourhood.
+fn sony_vaio_blobs(data: &[u8]) -> Vec<Blob> {
+    paired_marker_blobs(
+        data,
+        b"VAIO",
+        &[b"Package Manager", b"VAIO Package Manager"],
+        "Sony VAIO package (Package Manager container)",
+        "Sony VAIO Package Manager container.",
+        false,
+    )
+}
+
+/// ASUS update packages: an `MZ` installer mentioning ASUS plus BIOS/CAP
+/// nearby (the static payload scan above lists the firmware inside), or
+/// the 2 KiB CAP header shape handled in `descriptor_blob`.
+fn asus_blobs(data: &[u8]) -> Vec<Blob> {
+    paired_marker_blobs(
+        data,
+        b"ASUS",
+        &[b"BIOS", b"CAP", b"UEFI"],
+        "ASUS update package (CAP / exe installer)",
+        "ASUS BIOS update installer detected statically.",
+        true,
+    )
 }
 
 /// Find every firmware image and package container inside a file the user
@@ -1146,8 +1242,79 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
         "Fujitsu marker in an update package.",
     ));
 
-    // Apple IM4P payloads (split statically) and PBZX streams
-    // (detected, honestly not decoded — no PBZX decoder in BCF).
+    // ASUS exe-installer packages (CAP files with a 2 KiB header are
+    // handled above at the descriptor: blob starts at the payload).
+    out.extend(asus_blobs(data));
+
+    // Phoenix (TDK/SecureCore era) and Award (CBROM/MODBIN era) module
+    // containers, Portwell EFI packages and Gigabyte desktop AMI
+    // capsules: paired-marker detection with firmware validation, the
+    // same honest pattern as the vendor markers above. Where the inner
+    // layout is packed undocumented modules, the blob says so plainly.
+    out.extend(paired_marker_blobs(
+        data,
+        b"Phoenix",
+        &[b"TDK", b"SecureCore", b"PhoenixBIOS"],
+        "Phoenix update package (TDK/SecureCore style)",
+        "Phoenix marker pair in an update package; the TDK module packing is not decoded here.",
+        true,
+    ));
+    out.extend(paired_marker_blobs(
+        data,
+        b"Award",
+        &[b"CBROM", b"MODBIN", b"AWARD"],
+        "Award update package (CBROM/MODBIN era)",
+        "Award marker pair in an update package; Award module containers are not decoded here.",
+        true,
+    ));
+    out.extend(paired_marker_blobs(
+        data,
+        b"Portwell",
+        &[b"EFI", b"UEFI", b"BIOS"],
+        "Portwell EFI update package",
+        "Portwell marker in an EFI update package.",
+        true,
+    ));
+    out.extend(paired_marker_blobs(
+        data,
+        b"GIGABYTE",
+        &[b"AMI", b"UEFI", b"BIOS"],
+        "Gigabyte desktop AMI capsule/package",
+        "Gigabyte marker in a desktop AMI package.",
+        true,
+    ));
+    out.extend(paired_marker_blobs(
+        data,
+        b"Gigabyte",
+        &[b"AMI", b"UEFI", b"BIOS"],
+        "Gigabyte desktop AMI capsule/package",
+        "Gigabyte marker in a desktop AMI package.",
+        true,
+    ));
+
+    // HP EVSA: signature located and bounded only. The EVSA layout is not
+    // publicly documented well enough to parse safely, so no structure is
+    // invented here — location plus a bound (next descriptor end or EOF)
+    // is reported, explicitly not a claimed size.
+    for at in find_all(data, b"EVSA") {
+        let bound = descriptor_bound_end(data, at).unwrap_or(data.len());
+        let len = bound.saturating_sub(at);
+        if len == 0 {
+            continue;
+        }
+        out.push(Blob {
+            offset: at,
+            len,
+            kind: "HP EVSA region (detected, not parsed)".to_string(),
+            detail: format!(
+                "EVSA signature at 0x{at:08X}. The EVSA layout is undocumented, so only its location is reported; {} shown is the distance to the next descriptor bound or end of file, not a verified EVSA size. Nothing was decoded or executed.",
+                firmware::format_size(len)
+            ),
+        });
+    }
+
+    // Apple IM4P payloads (split statically) and PBZX streams (decoded
+    // when the chunk table validates; see apple.rs).
     for p in crate::apple::parse_im4p(data) {
         let type_label = if p.fourcc.is_empty() {
             "unknown type".to_string()
@@ -1179,14 +1346,26 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
         });
     }
     for at in crate::apple::find_pbzx(data) {
-        out.push(Blob {
-            offset: at,
-            len: data.len() - at,
-            kind: "Apple PBZX compressed stream".to_string(),
-            detail:
-                "PBZX chunked compression detected — BCF has no PBZX decoder, so this payload was not decoded. Decompress it with an Apple OTA/pbzx tool first, then scan the result."
-                    .to_string(),
-        });
+        match crate::apple::decode_pbzx_at(data, at) {
+            Ok(decoded) => out.push(Blob {
+                offset: at,
+                len: decoded.consumed,
+                kind: "Apple PBZX decoded stream".to_string(),
+                detail: format!(
+                    "{} chunk(s) decoded to {} (usually a CPIO archive). Saving or opening this candidate gives the decoded bytes — see apple.rs for the supported chunk kinds. Nothing was executed.",
+                    decoded.chunks.len(),
+                    firmware::format_size(decoded.payload.len())
+                ),
+            }),
+            Err(e) => out.push(Blob {
+                offset: at,
+                len: data.len() - at,
+                kind: "Apple PBZX compressed stream".to_string(),
+                detail: format!(
+                    "PBZX chunked compression detected but this stream was not decoded: {e}. Decompress it with an Apple OTA/pbzx tool first, then scan the result."
+                ),
+            }),
+        }
     }
 
     // Drop exact duplicates and nested copies of a larger candidate, then sort.
@@ -1208,6 +1387,13 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
 }
 
 pub fn extract_blob(data: &[u8], blob: &Blob) -> Vec<u8> {
+    // A decoded PBZX candidate extracts to its decoded payload, not to
+    // the compressed bytes in the package.
+    if blob.kind.contains("Apple PBZX decoded") {
+        if let Ok(decoded) = crate::apple::decode_pbzx_at(data, blob.offset) {
+            return decoded.payload;
+        }
+    }
     let end = blob.end().min(data.len());
     if blob.offset >= end {
         Vec::new()
@@ -1399,6 +1585,69 @@ pub fn analyze_me(img: &FirmwareImage) -> Option<MeInfo> {
         cse_svn: manifest.as_ref().map(|m| m.svn),
         manifest_offset: manifest.as_ref().map(|m| m.offset),
     })
+}
+
+/// Bytes of one `$FPT` module (bounds-checked; empty when out of range).
+/// Extraction is read-only: nothing is rebuilt or re-signed.
+pub fn extract_fpt_entry(img: &FirmwareImage, entry: &FptEntry) -> Vec<u8> {
+    let end = entry.offset.saturating_add(entry.len).min(img.data.len());
+    if entry.offset >= end {
+        Vec::new()
+    } else {
+        img.data[entry.offset..end].to_vec()
+    }
+}
+
+/// A companion component found next to the ME/CSME firmware (Sprint J3):
+/// PMC/GSC/PCHC-class `$FPT` partitions, plus the FIT CSE secure-boot
+/// entry when present. Version text is shown only when a version-like
+/// string actually parses inside the component; otherwise name and
+/// offset are all that is claimed.
+#[derive(Clone, Debug)]
+pub struct CompanionComponent {
+    pub name: String,
+    pub offset: usize,
+    pub len: usize,
+    pub version: Option<String>,
+    pub source: String,
+}
+
+pub fn companion_components(img: &FirmwareImage) -> Vec<CompanionComponent> {
+    let mut out = Vec::new();
+    if let Some(me) = analyze_me(img) {
+        for e in &me.entries {
+            let hay = format!("{} {}", e.name, e.owner).to_ascii_uppercase();
+            if hay.contains("PMC") || hay.contains("GSC") || hay.contains("PCHC") {
+                let end = (e.offset + e.len).min(img.data.len());
+                let slice = if e.offset < end {
+                    &img.data[e.offset..end]
+                } else {
+                    &[]
+                };
+                out.push(CompanionComponent {
+                    name: format!("{} ({})", e.name, e.owner),
+                    offset: e.offset,
+                    len: e.len,
+                    version: best_version(slice),
+                    source: "$FPT partition".to_string(),
+                });
+            }
+        }
+    }
+    if let Some(fit) = crate::fit::parse(&img.data, &img.regions) {
+        for e in &fit.entries {
+            if e.etype == 0x10 {
+                out.push(CompanionComponent {
+                    name: "CSE secure boot component".to_string(),
+                    offset: e.offset,
+                    len: e.size_bytes,
+                    version: None,
+                    source: "FIT entry".to_string(),
+                });
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1879,6 +2128,110 @@ pub fn msdm_bytes(img: &FirmwareImage, table: &Msdm) -> Vec<u8> {
         Vec::new()
     } else {
         img.data[table.offset..end].to_vec()
+    }
+}
+
+/// Offset of a readable 29-char product key inside `data`, if present
+/// (five groups of five alphanumeric characters separated by `-`).
+fn ascii_key_slot(data: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i + 29 <= data.len() {
+        let s = read_ascii(data, i, 29);
+        if s.len() == 29 {
+            let groups: Vec<&str> = s.split('-').collect();
+            if groups.len() == 5
+                && groups.iter().all(|g| g.len() == 5)
+                && groups
+                    .iter()
+                    .all(|g| g.chars().all(|c| c.is_ascii_alphanumeric()))
+            {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Write the user's OWN product key into the readable ASCII slot of an
+/// MSDM table (Sprint L2). Rules, deliberately strict:
+/// - the key must be five groups of five letters/digits (`XXXXX-...`);
+/// - the image's MSDM table must already contain a readable text slot —
+///   when only MSDM's raw binary key field exists, BCF explains that and
+///   changes nothing, rather than guessing an encoding;
+/// - the ACPI checksum byte is repaired after the write;
+/// - the result is always a new byte vector (the opened file is never
+///   modified). Only ever use a key that belongs to the machine owner.
+pub fn set_msdm_ascii_key(img: &FirmwareImage, key: &str) -> Outcome {
+    fn unchanged(data: Vec<u8>, summary: String) -> Outcome {
+        Outcome {
+            data,
+            summary,
+            changes: Vec::new(),
+            warnings: Vec::new(),
+            changed: false,
+        }
+    }
+    let cleaned: String = key.trim().to_ascii_uppercase();
+    let groups: Vec<&str> = cleaned.split('-').collect();
+    let valid = cleaned.len() == 29
+        && groups.len() == 5
+        && groups.iter().all(|g| g.len() == 5)
+        && groups
+            .iter()
+            .all(|g| g.chars().all(|c| c.is_ascii_alphanumeric()));
+    if !valid {
+        return unchanged(
+            img.data.clone(),
+            "That is not a product-key format BCF understands (five groups of five letters or digits, separated by '-'). Nothing was changed.".to_string(),
+        );
+    }
+    let Some(table) = find_msdm(img) else {
+        return unchanged(
+            img.data.clone(),
+            "No MSDM table was found in this image, so there is nowhere to write a key. Nothing was changed.".to_string(),
+        );
+    };
+    let table_end = (table.offset + table.length).min(img.data.len());
+    let slot = ascii_key_slot(&img.data[table.offset..table_end]);
+    let Some(slot_rel) = slot else {
+        return unchanged(
+            img.data.clone(),
+            "This MSDM table stores its key only as raw binary data — there is no readable text slot to write into. BCF won't guess the vendor encoding, so nothing was changed. (On this machine the key is normally restored by entering it in Windows Setup or the vendor service tool.)".to_string(),
+        );
+    };
+    let slot_at = table.offset + slot_rel;
+    let mut data = img.data.clone();
+    data[slot_at..slot_at + 29].copy_from_slice(cleaned.as_bytes());
+    // Repair the ACPI checksum byte (table offset +9) so the whole table
+    // sums to zero modulo 256 again.
+    data[table.offset + 9] = 0;
+    let sum: u32 = data[table.offset..table_end]
+        .iter()
+        .map(|b| *b as u32)
+        .sum();
+    data[table.offset + 9] = ((256 - (sum % 256)) % 256) as u8;
+    Outcome {
+        summary: format!(
+            "Wrote your key into the readable MSDM slot at 0x{slot_at:08X} and repaired the table checksum. Save this as a new file; the opened image was not modified."
+        ),
+        changes: vec![
+            Change {
+                offset: slot_at,
+                length: 29,
+                note: "MSDM readable key slot replaced (equal length)".to_string(),
+            },
+            Change {
+                offset: table.offset + 9,
+                length: 1,
+                note: "MSDM ACPI checksum byte repaired".to_string(),
+            },
+        ],
+        warnings: vec![
+            "Only write keys you own. A key written here is only honoured if the machine's firmware/Windows setup reads MSDM at boot.".to_string(),
+        ],
+        data,
+        changed: true,
     }
 }
 
@@ -2577,7 +2930,7 @@ mod tests {
             .iter()
             .find(|b| b.kind.contains("PBZX"))
             .expect("pbzx blob");
-        assert!(pbzx.detail.contains("no PBZX decoder"), "{}", pbzx.detail);
+        assert!(pbzx.detail.contains("not decoded"), "{}", pbzx.detail);
     }
 
     fn smbios_dump(serial: &str, product: &str, uuid_fill: u8) -> Vec<u8> {
@@ -2687,5 +3040,117 @@ mod tests {
         assert!(cands
             .iter()
             .any(|c| c.offset == 0x1000 && c.signature == "KB9542"));
+    }
+
+    #[test]
+    fn msdm_setter_writes_own_key_and_repairs_checksum() {
+        let mut d = vec![0u8; 0x10000];
+        let at = 0x2000usize;
+        d[at..at + 4].copy_from_slice(b"MSDM");
+        let len = 0x24 + 33;
+        d[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+        d[at + 36] = 1;
+        d[at + 0x24 + 33 - 29..at + 0x24 + 33].copy_from_slice(b"ABCDE-FGHIJ-KLMNO-PQRST-UVWXY");
+        let sum: u32 = d[at..at + len].iter().map(|b| *b as u32).sum();
+        d[at + 9] = ((256 - (sum % 256)) % 256) as u8;
+        let img = firmware_from(d);
+        // Bad format: rejected, nothing changes.
+        let bad = set_msdm_ascii_key(&img, "not-a-key");
+        assert!(!bad.changed);
+        assert_eq!(bad.data, img.data);
+        // Valid own key: equal-length write + repaired checksum.
+        let out = set_msdm_ascii_key(&img, "12345-ABCDE-67890-FGHIJ-KLMNO");
+        assert!(out.changed, "{}", out.summary);
+        let out_img = firmware_from(out.data.clone());
+        let m = find_msdm(&out_img).expect("msdm after write");
+        assert!(m.checksum_ok);
+        assert_eq!(
+            m.ascii_key.as_deref(),
+            Some("12345-ABCDE-67890-FGHIJ-KLMNO")
+        );
+        // Original image untouched.
+        assert_ne!(img.data, out.data);
+    }
+
+    #[test]
+    fn msdm_setter_refuses_raw_only_table() {
+        // MSDM with only raw binary key bytes: no readable slot exists.
+        let mut d = vec![0u8; 0x10000];
+        let at = 0x2000usize;
+        d[at..at + 4].copy_from_slice(b"MSDM");
+        let len = 0x24 + 33;
+        d[at + 4..at + 8].copy_from_slice(&(len as u32).to_le_bytes());
+        d[at + 36] = 1;
+        for b in &mut d[at + 40..at + 0x24 + 33] {
+            *b = 0x37; // filler that is not a readable key
+        }
+        let img = firmware_from(d);
+        let out = set_msdm_ascii_key(&img, "12345-ABCDE-67890-FGHIJ-KLMNO");
+        assert!(!out.changed);
+        assert!(out.summary.contains("raw binary"), "{}", out.summary);
+        assert_eq!(out.data, img.data);
+    }
+
+    #[test]
+    fn evsa_truncated_bytes_never_panic() {
+        // Signature at EOF with almost nothing after it.
+        let mut d = vec![0xAAu8; 0x200];
+        d[0x1FC..0x200].copy_from_slice(b"EVSA");
+        let blobs = find_blobs(&d);
+        assert!(blobs.iter().any(|b| b.kind.contains("EVSA")));
+        // Bare signature only.
+        let blobs = find_blobs(b"EVSA");
+        assert!(blobs.iter().any(|b| b.kind.contains("EVSA")));
+        // Empty / tiny inputs.
+        assert!(find_blobs(&[]).is_empty());
+        assert!(find_blobs(b"E").is_empty());
+        assert!(find_blobs(b"EV").is_empty());
+    }
+
+    #[test]
+    fn phoenix_award_and_gigabyte_markers_detected_statically() {
+        let mut d = vec![0u8; 0x30000];
+        d[0..2].copy_from_slice(b"MZ");
+        d[0x100..0x100 + 11].copy_from_slice(b"PhoenixBIOS");
+        d[0x200..0x203].copy_from_slice(b"TDK");
+        d[0x4000..0x4002].copy_from_slice(b"MZ");
+        // Award marker at 0x4100 with CBROM nearby, inside its own MZ exe.
+        d[0x4100..0x4105].copy_from_slice(b"Award");
+        d[0x4200..0x4205].copy_from_slice(b"CBROM");
+        d[0x8000..0x8002].copy_from_slice(b"MZ");
+        d[0x8100..0x8100 + 8].copy_from_slice(b"GIGABYTE");
+        d[0x8200..0x8203].copy_from_slice(b"AMI");
+        let blobs = find_blobs(&d);
+        let kinds: Vec<&str> = blobs.iter().map(|b| b.kind.as_str()).collect();
+        assert!(kinds.iter().any(|k| k.contains("Phoenix")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k.contains("Award")), "{kinds:?}");
+        assert!(kinds.iter().any(|k| k.contains("Gigabyte")), "{kinds:?}");
+        // The Phoenix span has no validated firmware inside, so its note
+        // must be honest about the unsupported sub-format.
+        let phoenix = blobs.iter().find(|b| b.kind.contains("Phoenix")).unwrap();
+        assert!(phoenix.detail.contains("unsupported"), "{}", phoenix.detail);
+    }
+
+    #[test]
+    fn pbzx_decoded_blob_extracts_decoded_bytes() {
+        // Plain stored PBZX chunk wrapping a known payload.
+        let body = b"decoded-payload-bytes";
+        let mut d = vec![0xEEu8; 0x2000];
+        let at = 0x400usize;
+        d[at..at + 4].copy_from_slice(b"pbzx");
+        let b = at + 12;
+        d[b..b + 8].copy_from_slice(&(body.len() as u64).to_be_bytes());
+        d[b + 8..b + 16].copy_from_slice(&(body.len() as u64).to_be_bytes());
+        d[b + 16..b + 16 + body.len()].copy_from_slice(body);
+        // Zero end-marker after the chunk (stream terminator).
+        for byte in &mut d[b + 16 + body.len()..b + 16 + body.len() + 16] {
+            *byte = 0;
+        }
+        let blobs = find_blobs(&d);
+        let blob = blobs
+            .iter()
+            .find(|x| x.kind.contains("Apple PBZX decoded"))
+            .expect("decoded pbzx blob");
+        assert_eq!(extract_blob(&d, blob), body.to_vec());
     }
 }
