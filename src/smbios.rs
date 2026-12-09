@@ -24,6 +24,9 @@ pub struct SmbiosStructure {
     #[allow(dead_code)]
     pub length: usize,
     pub strings: Vec<String>,
+    /// File offset of each string in `strings` (parallel vector), so a
+    /// string field can be rewritten in place by a same-length transplant.
+    pub string_offsets: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +49,135 @@ impl SmbiosInfo {
     pub fn count_type(&self, t: u8) -> usize {
         self.structures.iter().filter(|s| s.stype == t).count()
     }
+}
+
+/// One copyable identity field inside an SMBIOS table: a named string
+/// slot (serial, SKU…) or the 16-byte system UUID. `byte_offset`/`byte_len`
+/// describe the exact bytes in the file it was parsed from, which is what
+/// the equal-length transplant rule checks before copying.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityField {
+    /// Stable id used to match source and target, e.g. `type1_serial`.
+    pub id: String,
+    /// Plain-language label for the table shown to the person.
+    pub label: String,
+    pub stype: u8,
+    /// Display value (the string itself, or the UUID in text form).
+    pub value: String,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    /// True for the formatted 16-byte UUID (not a string slot).
+    pub is_uuid: bool,
+    /// Index of the structure within its type (0 for the first), so a
+    /// second memory device etc. does not collide with the first.
+    pub ordinal: usize,
+}
+
+fn uuid_text(b: &[u8]) -> String {
+    if b.len() < 16 {
+        return "-".to_string();
+    }
+    format!(
+        "{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        u16::from_le_bytes([b[4], b[5]]),
+        u16::from_le_bytes([b[6], b[7]]),
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+/// String-indexed fields per structure type: (formatted-area offset of
+/// the 1-based string-number byte, field slug, plain label), following
+/// the public SMBIOS specification layouts for types 0/1/2/3.
+fn string_field_specs(stype: u8) -> &'static [(usize, &'static str, &'static str)] {
+    match stype {
+        0 => &[
+            (0x04, "vendor", "BIOS vendor"),
+            (0x05, "version", "BIOS version"),
+            (0x08, "release_date", "BIOS release date"),
+        ],
+        1 => &[
+            (0x04, "manufacturer", "System manufacturer"),
+            (0x05, "product", "System product (SKU family)"),
+            (0x06, "version", "System version"),
+            (0x07, "serial", "System serial number"),
+        ],
+        2 => &[
+            (0x04, "manufacturer", "Board manufacturer"),
+            (0x05, "product", "Board product"),
+            (0x06, "version", "Board version"),
+            (0x07, "serial", "Board serial number"),
+            (0x08, "asset_tag", "Board asset tag"),
+        ],
+        3 => &[
+            (0x04, "manufacturer", "Chassis manufacturer"),
+            (0x06, "version", "Chassis version"),
+            (0x07, "serial", "Chassis serial number"),
+            (0x08, "asset_tag", "Chassis asset tag"),
+        ],
+        _ => &[],
+    }
+}
+
+/// Every copyable identity field in a parsed table, with byte offsets
+/// into `data` (the buffer `info` was parsed from).
+pub fn identity_fields(data: &[u8], info: &SmbiosInfo) -> Vec<IdentityField> {
+    let mut out: Vec<IdentityField> = Vec::new();
+    let mut seen: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
+    for s in &info.structures {
+        let ordinal = {
+            let n = seen.entry(s.stype).or_insert(0);
+            let v = *n;
+            *n += 1;
+            v
+        };
+        for (field_off, slug, label) in string_field_specs(s.stype) {
+            let Some(&index_byte) = data.get(s.offset + field_off) else {
+                continue;
+            };
+            if index_byte == 0 {
+                continue; // "unknown" per the spec
+            }
+            let idx = (index_byte as usize).saturating_sub(1);
+            let (Some(value), Some(&byte_offset)) = (s.strings.get(idx), s.string_offsets.get(idx))
+            else {
+                continue;
+            };
+            out.push(IdentityField {
+                id: format!("type{}_{slug}#{ordinal}", s.stype),
+                label: label.to_string(),
+                stype: s.stype,
+                value: value.clone(),
+                byte_offset,
+                byte_len: value.len(),
+                is_uuid: false,
+                ordinal,
+            });
+        }
+        // Type 1 UUID: formatted bytes 0x08..0x18.
+        if s.stype == 1 && s.length >= 0x18 {
+            if let Some(uuid) = data.get(s.offset + 8..s.offset + 24) {
+                out.push(IdentityField {
+                    id: format!("type1_uuid#{ordinal}"),
+                    label: "System UUID".to_string(),
+                    stype: 1,
+                    value: uuid_text(uuid),
+                    byte_offset: s.offset + 8,
+                    byte_len: 16,
+                    is_uuid: true,
+                    ordinal,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn rd_u16(d: &[u8], o: usize) -> Option<u16> {
@@ -72,7 +204,9 @@ fn cstr(d: &[u8], at: usize, max: usize) -> String {
 }
 
 /// Strings after the formatted area: NUL-separated, double-NUL ends them.
-fn parse_strings(d: &[u8], at: usize, limit: usize) -> (Vec<String>, usize) {
+/// Returns the strings paired with their file offsets, plus the offset
+/// just past the terminating double NUL.
+fn parse_strings(d: &[u8], at: usize, limit: usize) -> (Vec<(String, usize)>, usize) {
     let mut out = Vec::new();
     let mut i = at;
     if i < limit && d[i] == 0 {
@@ -85,7 +219,7 @@ fn parse_strings(d: &[u8], at: usize, limit: usize) -> (Vec<String>, usize) {
         }
         let s = cstr(d, start, i - start);
         if !s.is_empty() {
-            out.push(s);
+            out.push((s, start));
         }
         i += 1; // skip NUL
         if i < limit && d[i] == 0 {
@@ -117,15 +251,20 @@ fn walk(data: &[u8], start: usize, max: usize) -> Vec<SmbiosStructure> {
                 stype,
                 length,
                 strings: Vec::new(),
+                string_offsets: Vec::new(),
             });
             break;
         }
-        let (strings, next) = parse_strings(data, pos + length, limit);
+        let (pairs, next) = parse_strings(data, pos + length, limit);
+        let (strings, string_offsets) = pairs
+            .into_iter()
+            .unzip::<String, usize, Vec<String>, Vec<usize>>();
         out.push(SmbiosStructure {
             offset: pos,
             stype,
             length,
             strings,
+            string_offsets,
         });
         if next <= pos {
             break;
@@ -276,6 +415,52 @@ mod tests {
         );
         assert!(info.summaries().iter().any(|s| s.contains("Dell Inc.")));
         assert_eq!(info.count_type(1), 1);
+    }
+
+    #[test]
+    fn identity_fields_carry_offsets_and_uuid() {
+        let mut d = vec![0u8; 0x10000];
+        structure_at(&mut d, 0x1000, 0, &[0, 0x18, 1, 2, 3, 4], &["AMI", "1.2"]);
+        let next = 0x1000 + 6 + 4 + 4 + 1;
+        // Type 1, formatted length 0x1B: manufacturer=1, product=2,
+        // version=3, serial=4, then a 16-byte UUID at +8.
+        let mut f1 = vec![0u8; 0x1B];
+        // File offsets within the structure (helper copies f1[2..] to at+2).
+        f1[4] = 1; // manufacturer -> string 1
+        f1[5] = 2; // product -> string 2
+        f1[6] = 3; // version -> string 3
+        f1[7] = 4; // serial -> string 4
+        f1[8] = 0x11;
+        f1[9] = 0x22;
+        structure_at(
+            &mut d,
+            next,
+            1,
+            &f1,
+            &["Dell Inc.", "XPS Sample", "Rev A", "SN123"],
+        );
+        let info = parse(&d).expect("smbios table");
+        let fields = identity_fields(&d, &info);
+        let serial = fields
+            .iter()
+            .find(|f| f.id.starts_with("type1_serial"))
+            .expect("serial field");
+        assert_eq!(serial.value, "SN123");
+        assert_eq!(serial.byte_len, 5);
+        assert_eq!(&d[serial.byte_offset..serial.byte_offset + 5], b"SN123");
+        let uuid = fields
+            .iter()
+            .find(|f| f.id.contains("uuid"))
+            .expect("uuid field");
+        assert!(uuid.is_uuid);
+        assert_eq!(uuid.byte_len, 16);
+        assert_eq!(uuid.byte_offset, next + 8);
+        assert!(uuid.value.starts_with("00002211"));
+        let product = fields
+            .iter()
+            .find(|f| f.id.starts_with("type1_product"))
+            .expect("product field");
+        assert_eq!(product.value, "XPS Sample");
     }
 
     #[test]

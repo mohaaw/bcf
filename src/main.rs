@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apple;
 mod chips;
 mod cse;
 mod devices;
@@ -201,7 +202,7 @@ impl Tab {
             Tab::Regions => "descriptor map extract region",
             Tab::Volumes => "uefi firmware volume files guid",
             Tab::Strings => "text serial version vendor search",
-            Tab::Hex => "hex bytes view offset dump overlay",
+            Tab::Hex => "hex bytes view offset dump overlay edit byte",
             Tab::Compare => "diff backup second file check",
             Tab::Fix => "repair me engine password nvram clear",
             Tab::Create => "edit mac replace pad resize blank split checksum capsule",
@@ -223,6 +224,9 @@ enum PickFor {
     Donor,
     ImportRegion,
     SaveOutput,
+    TransplantSource,
+    VssImport,
+    VssSidecar,
 }
 
 /// A command that can be run from the quick-jump palette.
@@ -331,6 +335,26 @@ struct App {
     smbios_info: Option<smbios::SmbiosInfo>,
     ack_protected: bool,
     hex_offset_input: String,
+    hex_selected: Option<usize>,
+    hex_edit_offset_input: String,
+    hex_value_input: String,
+    hex_staged: Vec<edit::ByteEdit>,
+    hex_applied: Vec<edit::ByteEdit>,
+    hex_confirm_open: bool,
+    hex_confirm_ack: bool,
+    transplant_input: String,
+    transplant_source_data: Vec<u8>,
+    transplant_source_fields: Vec<smbios::IdentityField>,
+    transplant_target_fields: Vec<smbios::IdentityField>,
+    transplant_selected: Vec<String>,
+    transplant_ec_selected: Vec<String>,
+    transplant_ec_hits: Vec<(String, Vec<usize>)>,
+    transplant_ack: bool,
+    transplant_rows: Vec<toolkit::TransplantRow>,
+    vss_stores: Vec<vss::VssStore>,
+    vss_import_input: String,
+    vss_sidecar_input: String,
+    stock_guard_scripts: Vec<pfat::GuardScript>,
     combine_a_input: String,
     combine_b_input: String,
 
@@ -408,6 +432,26 @@ impl Default for App {
             smbios_info: None,
             ack_protected: false,
             hex_offset_input: String::from("0"),
+            hex_selected: None,
+            hex_edit_offset_input: String::from("0"),
+            hex_value_input: String::from("FF"),
+            hex_staged: Vec::new(),
+            hex_applied: Vec::new(),
+            hex_confirm_open: false,
+            hex_confirm_ack: false,
+            transplant_input: String::new(),
+            transplant_source_data: Vec::new(),
+            transplant_source_fields: Vec::new(),
+            transplant_target_fields: Vec::new(),
+            transplant_selected: Vec::new(),
+            transplant_ec_selected: Vec::new(),
+            transplant_ec_hits: Vec::new(),
+            transplant_ack: false,
+            transplant_rows: Vec::new(),
+            vss_stores: Vec::new(),
+            vss_import_input: String::new(),
+            vss_sidecar_input: String::new(),
+            stock_guard_scripts: Vec::new(),
             combine_a_input: String::new(),
             combine_b_input: String::new(),
             status: vec!["Welcome to BCF. Drag a firmware file or a vendor update onto the window, or use Home to pick a job.".to_string()],
@@ -511,6 +555,20 @@ impl App {
         self.smbios_info = None;
         self.ack_protected = false;
         self.hex_offset_input = "0".to_string();
+        self.hex_selected = None;
+        self.hex_edit_offset_input = "0".to_string();
+        self.hex_staged.clear();
+        self.hex_applied.clear();
+        self.hex_confirm_open = false;
+        self.hex_confirm_ack = false;
+        self.transplant_source_data.clear();
+        self.transplant_source_fields.clear();
+        self.transplant_target_fields.clear();
+        self.transplant_selected.clear();
+        self.transplant_ec_selected.clear();
+        self.transplant_ec_hits.clear();
+        self.transplant_rows.clear();
+        self.vss_stores.clear();
         self.password_hits.clear();
         self.selected_region = None;
         self.selected_block = None;
@@ -557,6 +615,7 @@ impl App {
         self.cab_files = toolkit::unpack_cabinet(&bytes)
             .map(|files| files.into_iter().map(|f| (f.name, f.data)).collect())
             .unwrap_or_default();
+        self.stock_guard_scripts = pfat::guard_scripts(&bytes, &pfat::parse_all(&bytes, None));
         self.stock_input = path.display().to_string();
         self.stock_save = suggested_output(path, "-stock");
         let described = toolkit::describe_file(path, &bytes);
@@ -582,6 +641,99 @@ impl App {
             }
             Err(e) => self.log(format!("Could not read {}: {e}", path.display())),
         }
+    }
+
+    /// Load the source dump for a DMI transplant and pair its identity
+    /// fields with the open image's. The source file is only read.
+    fn load_transplant_source(&mut self, path: &Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.log(format!("Could not read {}: {e}", path.display()));
+                return;
+            }
+        };
+        let source_fields = smbios::parse(&bytes)
+            .map(|info| smbios::identity_fields(&bytes, &info))
+            .unwrap_or_default();
+        let (target_fields, ec_hits) = match &self.image {
+            Some(img) => {
+                let fields = smbios::parse(&img.data)
+                    .map(|info| smbios::identity_fields(&img.data, &info))
+                    .unwrap_or_default();
+                let hits = fields
+                    .iter()
+                    .map(|f| {
+                        let end = (f.byte_offset + f.byte_len).min(img.data.len());
+                        let raw = if f.byte_offset < end {
+                            img.data[f.byte_offset..end].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        (f.id.clone(), toolkit::ec_identity_hits(img, &raw))
+                    })
+                    .collect::<Vec<_>>();
+                (fields, hits)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+        // Pre-select fields present in both dumps with equal lengths.
+        let selected = target_fields
+            .iter()
+            .filter(|t| {
+                source_fields
+                    .iter()
+                    .any(|s| s.id == t.id && s.byte_len == t.byte_len)
+            })
+            .map(|t| t.id.clone())
+            .collect::<Vec<_>>();
+        self.transplant_source_data = bytes;
+        self.transplant_source_fields = source_fields;
+        self.transplant_target_fields = target_fields;
+        self.transplant_ec_hits = ec_hits;
+        self.transplant_selected = selected;
+        self.transplant_ec_selected.clear();
+        self.transplant_rows.clear();
+        self.tab = Tab::Tools;
+        self.log(format!(
+            "Loaded identity source {} ({} field(s); {} match this image at equal length).",
+            path.display(),
+            self.transplant_source_fields.len(),
+            self.transplant_selected.len()
+        ));
+    }
+
+    /// Apply hex byte edits to the in-memory copy (never the opened
+    /// file), re-analyse it, and record the outcome like other edits so
+    /// it can be saved as a new file and appears in the activity log.
+    fn apply_hex_now(&mut self, edits: Vec<edit::ByteEdit>) {
+        let out = match &self.image {
+            Some(img) => edit::apply_hex_bytes(img, &edits),
+            None => return,
+        };
+        let summary = out.summary.clone();
+        if out.changed {
+            let path = self
+                .image
+                .as_ref()
+                .map(|i| i.path.clone())
+                .unwrap_or_default();
+            self.image = Some(firmware::analyze(&path, out.data.clone()));
+            // Derived caches describe the old bytes; drop them.
+            self.me_info = None;
+            self.ec_splits.clear();
+            self.ec_hints.clear();
+            self.ec_v2.clear();
+            self.nvram.clear();
+            self.vss_entries.clear();
+            self.vss_stores.clear();
+            self.smbios_info = None;
+            self.identity.clear();
+            self.transplant_target_fields.clear();
+            self.transplant_rows.clear();
+        }
+        self.last_repair = Some(out);
+        self.log(summary);
     }
 
     fn save_bytes(&mut self, path: &Path, bytes: &[u8], what: &str) {
@@ -657,6 +809,18 @@ impl App {
             PickFor::SaveOutput => {
                 self.save_input = path.display().to_string();
             }
+            PickFor::TransplantSource => {
+                self.transplant_input = path.display().to_string();
+                self.load_transplant_source(&path);
+            }
+            PickFor::VssImport => {
+                self.vss_import_input = path.display().to_string();
+                self.tab = Tab::Tools;
+            }
+            PickFor::VssSidecar => {
+                self.vss_sidecar_input = path.display().to_string();
+                self.tab = Tab::Tools;
+            }
         }
     }
 
@@ -676,6 +840,9 @@ impl App {
             PickFor::Donor => "Choose a donor file",
             PickFor::ImportRegion => "Choose a region or image to import",
             PickFor::SaveOutput => "Choose where to save",
+            PickFor::TransplantSource => "Choose the source dump for identity copy",
+            PickFor::VssImport => "Choose an exported settings store",
+            PickFor::VssSidecar => "Choose the store sidecar text file",
         };
 
         let mut choose_with_enter = false;
@@ -2959,6 +3126,57 @@ impl App {
 
                 ui.add_space(4.0);
 
+                if !self.stock_guard_scripts.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("Intel BIOS Guard script (read-only listing)")
+                                .strong()
+                                .color(ACCENT),
+                        );
+                        ui.label("Decoded from the PFAT script component(s) in this package. This view is read-only: BCF never edits or re-signs a BIOS Guard script, and parameter words are shown exactly as stored.");
+                        for script in self.stock_guard_scripts.clone() {
+                            ui.add_space(4.0);
+                            ui.label(egui::RichText::new(format!(
+                                "{} · 0x{:08X} · {} · {}",
+                                script.component_name,
+                                script.offset,
+                                firmware::format_size(script.len),
+                                script.note
+                            )).strong());
+                            if script.decoded {
+                                for op in script.ops.iter().take(200) {
+                                    let params = op
+                                        .params
+                                        .iter()
+                                        .map(|p| format!("0x{p:08X}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    ui.label(format!(
+                                        "  0x{:08X}: {} params=[{}]",
+                                        op.offset,
+                                        op.mnemonic(),
+                                        params
+                                    ));
+                                }
+                                if script.ops.len() > 200 {
+                                    ui.label(format!("… and {} more command(s).", script.ops.len() - 200));
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("Script not decoded — showing the raw bytes instead:").color(WARN),
+                                );
+                                if let Some((_, data)) = &self.stock_source {
+                                    let end = (script.offset + 512).min(data.len());
+                                    if script.offset < end {
+                                        ui_kit::hex_dump(ui, &data[script.offset..end], script.offset);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+
                 if self.stock_blobs.is_empty() {
                     ui.label(
                         egui::RichText::new(
@@ -3683,8 +3901,21 @@ impl App {
                 ui.label(egui::RichText::new("UEFI settings store (VSS)").strong().color(ACCENT));
                 ui.label("Structured view of the Aptio VSS variable store: named variables with GUIDs. Clearing by name touches only that variable; the blind NVRAM clear above and the password heuristic in Fix remain as labelled fallbacks.");
                 if ui.button("List VSS variables").clicked() {
-                    self.vss_entries = self.image.as_ref().map(vss::variables).unwrap_or_default();
-                    self.log(format!("{} VSS variable(s) found.", self.vss_entries.len()));
+                    self.vss_stores = self
+                        .image
+                        .as_ref()
+                        .map(vss::parse_image)
+                        .unwrap_or_default();
+                    self.vss_entries = self
+                        .vss_stores
+                        .iter()
+                        .flat_map(|s| s.entries.clone())
+                        .collect();
+                    self.log(format!(
+                        "{} VSS variable(s) in {} store(s) found.",
+                        self.vss_entries.len(),
+                        self.vss_stores.len()
+                    ));
                 }
                 if !self.vss_entries.is_empty() {
                     for e in self.vss_entries.iter().take(60) {
@@ -3719,6 +3950,83 @@ impl App {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Back up / restore the whole settings store").strong().color(ACCENT));
+                ui.label("Export saves the raw store bytes plus a small sidecar text file recording where the store lives. Restore writes an exported store back at the same store offset into a new copy — sizes must match exactly. This backs up your own settings; only do this on hardware you own.");
+                let mut export_store_at: Option<usize> = None;
+                for (i, store) in self.vss_stores.clone().iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "Store at 0x{:08X} · {} bytes · {} variable(s)",
+                            store.offset,
+                            store.size,
+                            store.entries.len()
+                        ));
+                        if ui.small_button("Export store…").clicked() {
+                            export_store_at = Some(i);
+                        }
+                    });
+                }
+                if self.vss_stores.is_empty() {
+                    ui.label("List the variables above first to find the store(s) in this image.");
+                }
+                if let Some(i) = export_store_at {
+                    if let (Some(store), Some(img)) = (self.vss_stores.get(i), self.image.as_ref()) {
+                        let store = store.clone();
+                        let (bytes, sidecar) = vss::export_store(&img.data, &store);
+                        let bin_path = suggested_output(&img.path, "-vss-store");
+                        let txt_path = PathBuf::from(&bin_path).with_extension("txt");
+                        self.save_bytes(&PathBuf::from(&bin_path), &bytes, "settings store backup");
+                        self.save_bytes(&txt_path, sidecar.as_bytes(), "settings store sidecar");
+                    }
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vss_import_input)
+                            .desired_width(300.0)
+                            .hint_text("exported store file (.bin)"),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        self.open_picker(PickFor::VssImport);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.vss_sidecar_input)
+                            .desired_width(300.0)
+                            .hint_text("matching sidecar (.txt, optional)"),
+                    );
+                    if ui.small_button("Browse…").clicked() {
+                        self.open_picker(PickFor::VssSidecar);
+                    }
+                });
+                if ui.button("Restore exported store into a copy").clicked() {
+                    let p = PathBuf::from(self.vss_import_input.trim().to_string());
+                    match std::fs::read(&p) {
+                        Err(e) => self.log(format!("Could not read {}: {e}", p.display())),
+                        Ok(bytes) => {
+                            let expected = if self.vss_sidecar_input.trim().is_empty() {
+                                None
+                            } else {
+                                std::fs::read_to_string(self.vss_sidecar_input.trim())
+                                    .ok()
+                                    .and_then(|t| vss::parse_sidecar(&t))
+                                    .map(|(off, _size)| off)
+                            };
+                            let out = self
+                                .image
+                                .as_ref()
+                                .map(|img| vss::import_store(img, &bytes, expected));
+                            if let Some(out) = out {
+                                let msg = out.summary.clone();
+                                self.last_repair = Some(out);
+                                self.log(msg);
+                            }
+                        }
+                    }
+                }
             });
 
             ui.add_space(8.0);
@@ -3830,6 +4138,147 @@ impl App {
                 }
             });
 
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Copy identity from another dump (DMI transplant)").strong().color(ACCENT));
+                ui.label("Copy identity fields (serial, UUID, product/SKU, asset tag…) from a source dump into a NEW copy of the open image. Only equal-length fields are copied in place; the source file is never modified. Use only on hardware you own or service — a transplanted identity that disagrees with the board's own markings can fail warranty or activation checks.");
+                let protections: Vec<String> = self
+                    .image
+                    .as_ref()
+                    .map(|img| img.protections.clone())
+                    .unwrap_or_default();
+                if !protections.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "⚠ Protected platform ({}): the firmware's own protection may reject or revert identity changes.",
+                            protections.join(", ")
+                        ))
+                        .color(WARN),
+                    );
+                    ui.checkbox(&mut self.transplant_ack, "I understand, and I have a verified backup of the original dump");
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.transplant_input)
+                            .desired_width(360.0)
+                            .hint_text("source dump to copy identity from"),
+                    );
+                    if ui.button("Browse…").clicked() {
+                        self.open_picker(PickFor::TransplantSource);
+                    }
+                    if ui.button("Load source identity").clicked() {
+                        let p = PathBuf::from(self.transplant_input.trim().to_string());
+                        self.load_transplant_source(&p);
+                    }
+                });
+                if self.transplant_source_data.is_empty() {
+                    ui.label("Open this image first, then load a second dump of the same machine family as the source. Matching fields are pre-ticked.");
+                } else {
+                    // Snapshot the pairing so checkboxes can mutate state.
+                    let target_fields = self.transplant_target_fields.clone();
+                    let source_fields = self.transplant_source_fields.clone();
+                    let ec_hits = self.transplant_ec_hits.clone();
+                    let mut toggles: Vec<(String, bool)> = Vec::new();
+                    let mut ec_toggles: Vec<(String, bool)> = Vec::new();
+                    egui::Grid::new("transplant_pairing")
+                        .num_columns(6)
+                        .striped(true)
+                        .spacing([10.0, 3.0])
+                        .show(ui, |ui| {
+                            for h in ["Copy", "Field", "Source value", "This image (before)", "Length", "Also copy into EC"] {
+                                ui.label(egui::RichText::new(h).strong());
+                            }
+                            ui.end_row();
+                            for t in &target_fields {
+                                let src = source_fields.iter().find(|s| s.id == t.id);
+                                let equal = src.map(|s| s.byte_len == t.byte_len).unwrap_or(false);
+                                let mut on = self.transplant_selected.contains(&t.id) && equal;
+                                ui.checkbox(&mut on, "");
+                                toggles.push((t.id.clone(), on && equal));
+                                ui.label(&t.label);
+                                ui.label(src.map(|s| s.value.clone()).unwrap_or_else(|| "— not in source —".to_string()));
+                                ui.label(&t.value);
+                                ui.label(match src {
+                                    None => "—".to_string(),
+                                    Some(s) if s.byte_len == t.byte_len => "equal ✓".to_string(),
+                                    Some(s) => format!("differ ({} vs {} B) — will skip", s.byte_len, t.byte_len),
+                                });
+                                let hits = ec_hits
+                                    .iter()
+                                    .find(|(id, _)| id == &t.id)
+                                    .map(|(_, h)| h.clone())
+                                    .unwrap_or_default();
+                                if hits.is_empty() {
+                                    ui.label("no EC copy found");
+                                    ec_toggles.push((t.id.clone(), false));
+                                } else {
+                                    let mut ec_on = self.transplant_ec_selected.contains(&t.id);
+                                    ui.checkbox(&mut ec_on, format!("at {}", hits.iter().map(|h| format!("0x{h:08X}")).collect::<Vec<_>>().join(", ")));
+                                    ec_toggles.push((t.id.clone(), ec_on));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    self.transplant_selected = toggles
+                        .into_iter()
+                        .filter(|(_, on)| *on)
+                        .map(|(id, _)| id)
+                        .collect();
+                    self.transplant_ec_selected = ec_toggles
+                        .into_iter()
+                        .filter(|(_, on)| *on)
+                        .map(|(id, _)| id)
+                        .collect();
+                    let can_copy = !self.transplant_selected.is_empty()
+                        && (protections.is_empty() || self.transplant_ack);
+                    let mut do_copy = false;
+                    if ui
+                        .add_enabled(can_copy, egui::Button::new("Copy selected identity into a new file"))
+                        .clicked()
+                    {
+                        do_copy = true;
+                    }
+                    if do_copy {
+                        let picked = self.transplant_selected.clone();
+                        let ec_picked = self.transplant_ec_selected.clone();
+                        let source = self.transplant_source_data.clone();
+                        if let Some(img) = self.image.as_ref() {
+                            let (out, rows) = toolkit::transplant_dmi(&source, img, &picked, &ec_picked);
+                            let msg = out.summary.clone();
+                            self.transplant_rows = rows;
+                            self.last_repair = Some(out);
+                            self.log(msg);
+                        }
+                    }
+                    if !self.transplant_rows.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Before / after:").strong());
+                        egui::Grid::new("transplant_rows")
+                            .num_columns(5)
+                            .striped(true)
+                            .spacing([10.0, 3.0])
+                            .show(ui, |ui| {
+                                for h in ["Field", "Source value", "Before (this image)", "After (new copy)", "Result"] {
+                                    ui.label(egui::RichText::new(h).strong());
+                                }
+                                ui.end_row();
+                                for r in &self.transplant_rows {
+                                    ui.label(format!("{} ({})", r.label, r.field_id));
+                                    ui.label(&r.source_value);
+                                    ui.label(&r.target_before);
+                                    ui.label(&r.target_after);
+                                    if r.ec_copied > 0 {
+                                        ui.label(format!("{} · EC spots copied: {}", r.status, r.ec_copied));
+                                    } else {
+                                        ui.label(&r.status);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    }
+                }
+            });
+
             self.ui_result(ui, "Last tool result", "tool output");
         });
     }
@@ -3839,8 +4288,8 @@ impl App {
             return;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("Hex view (read-only)");
-            ui.label("Browse the raw bytes with the region and volume overlay. This view never edits the file; use Create/Fix to build a changed copy.");
+            ui.heading("Hex view — edit a copy byte by byte");
+            ui.label("Browse the raw bytes with the region/volume/file overlay, click a byte, type its new hex value, stage it, then review and apply. Applying changes only the in-memory copy — the file you opened is never modified, and saving writes a new file.");
             let parse_off = |s: &str| -> usize {
                 let t = s.trim();
                 if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
@@ -3903,10 +4352,226 @@ impl App {
                 ui.label(egui::RichText::new(n).color(ACCENT).size(11.5));
             }
             ui.add_space(4.0);
+            let protections: Vec<String> = self
+                .image
+                .as_ref()
+                .map(|img| img.protections.clone())
+                .unwrap_or_default();
+            if !protections.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "⚠ Protected platform ({}): the firmware's own protection may reject or revert byte edits. Keep your verified backup.",
+                        protections.join(", ")
+                    ))
+                    .color(WARN),
+                );
+                ui.add_space(4.0);
+            }
+            let staged_offsets: Vec<usize> =
+                self.hex_staged.iter().map(|e| e.offset).collect();
             if page.is_empty() {
                 ui.label("Nothing to show at that offset (past the end of the file).");
-            } else {
-                ui_kit::hex_dump(ui, &page, offset);
+            } else if let Some(clicked) =
+                ui_kit::hex_editor(ui, &page, offset, self.hex_selected, &staged_offsets)
+            {
+                self.hex_selected = Some(clicked);
+                self.hex_edit_offset_input = format!("0x{clicked:08X}");
+            }
+            if let Some(sel) = self.hex_selected {
+                if let Some(img) = self.image.as_ref() {
+                    if let Some(b) = img.data.get(sel) {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Selected byte at 0x{sel:08X} — currently {b:02X}."
+                            ))
+                            .color(ACCENT),
+                        );
+                    }
+                }
+            }
+
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Edit one byte").strong().color(ACCENT));
+                ui.label("Click a byte above (or type its offset), enter the new value as hex (00–FF), then stage it. Nothing is applied until you review the list and confirm.");
+                let mut stage_clicked = false;
+                ui.horizontal(|ui| {
+                    ui.label("Offset:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hex_edit_offset_input)
+                            .desired_width(130.0)
+                            .hint_text("0x100000"),
+                    );
+                    ui.label("New value (hex):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hex_value_input)
+                            .desired_width(80.0)
+                            .hint_text("FF"),
+                    );
+                    if ui.button("Stage byte edit").clicked() {
+                        stage_clicked = true;
+                    }
+                });
+                if stage_clicked {
+                    let off = parse_off(&self.hex_edit_offset_input);
+                    match ui_kit::parse_hex_byte(&self.hex_value_input) {
+                        None => self.log(format!(
+                            "That is not a hex byte: \"{}\". Type one or two hex digits, like FF or 0A.",
+                            self.hex_value_input.trim()
+                        )),
+                        Some(value) => {
+                            let original = self.image.as_ref().and_then(|i| i.data.get(off).copied());
+                            match original {
+                                None => self.log(format!(
+                                    "Offset 0x{off:08X} is past the end of the image."
+                                )),
+                                Some(original) if original == value => self.log(format!(
+                                    "The byte at 0x{off:08X} is already {value:02X}; nothing staged."
+                                )),
+                                Some(original) => {
+                                    if let Some(prev) =
+                                        self.hex_staged.iter_mut().find(|e| e.offset == off)
+                                    {
+                                        prev.new_value = value;
+                                    } else {
+                                        self.hex_staged.push(edit::ByteEdit {
+                                            offset: off,
+                                            original,
+                                            new_value: value,
+                                        });
+                                    }
+                                    self.hex_selected = Some(off);
+                                    self.log(format!(
+                                        "Staged byte edit at 0x{off:08X}: {original:02X} → {value:02X} (not applied yet)."
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if !self.hex_staged.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Staged edits (not applied yet):").strong());
+                    let mut revert_at: Option<usize> = None;
+                    for (i, e) in self.hex_staged.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "0x{:08X}: {:02X} → {:02X}",
+                                e.offset, e.original, e.new_value
+                            ));
+                            if ui.small_button("Revert byte").clicked() {
+                                revert_at = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = revert_at {
+                        let gone = self.hex_staged.remove(i);
+                        self.log(format!(
+                            "Reverted staged edit at 0x{:08X}; the byte keeps its current value.",
+                            gone.offset
+                        ));
+                    }
+                    if ui.button(format!(
+                        "Review and apply {} edit(s)…",
+                        self.hex_staged.len()
+                    ))
+                    .clicked()
+                    {
+                        self.hex_confirm_open = true;
+                        self.hex_confirm_ack = false;
+                    }
+                }
+                if !self.hex_applied.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Last applied hex edits:").strong());
+                    let mut revert_applied: Option<usize> = None;
+                    for (i, e) in self.hex_applied.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "0x{:08X}: {:02X} → {:02X}",
+                                e.offset, e.original, e.new_value
+                            ));
+                            if ui.small_button("Revert byte").clicked() {
+                                revert_applied = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = revert_applied {
+                        if let Some(e) = self.hex_applied.get(i).copied() {
+                            self.hex_applied.remove(i);
+                            self.apply_hex_now(vec![edit::ByteEdit {
+                                offset: e.offset,
+                                original: e.new_value,
+                                new_value: e.original,
+                            }]);
+                            self.log(format!(
+                                "Reverted the byte at 0x{:08X} back to {:02X} in the in-memory copy.",
+                                e.offset, e.original
+                            ));
+                        }
+                    }
+                }
+            });
+
+            self.ui_result(ui, "Last hex edit", "edited image");
+
+            // Confirmation dialog listing every changed offset.
+            if self.hex_confirm_open {
+                let mut open = true;
+                let mut do_apply = false;
+                let mut do_cancel = false;
+                egui::Window::new("Confirm hex edits")
+                    .open(&mut open)
+                    .collapsible(false)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ui.ctx(), |ui| {
+                        ui.label("These bytes will change in the in-memory copy. The file you opened is not modified; saving afterwards writes a new file.");
+                        ui.add_space(4.0);
+                        for e in &self.hex_staged {
+                            ui.label(format!(
+                                "0x{:08X}: {:02X} → {:02X}",
+                                e.offset, e.original, e.new_value
+                            ));
+                        }
+                        if !protections.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "⚠ Protected platform ({}): edits may be rejected or reverted by the firmware's own protection.",
+                                    protections.join(", ")
+                                ))
+                                .color(WARN),
+                            );
+                            ui.checkbox(&mut self.hex_confirm_ack, "I understand, and I have a verified backup of the original dump");
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let enabled = protections.is_empty() || self.hex_confirm_ack;
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Apply to copy"))
+                                .clicked()
+                            {
+                                do_apply = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                do_cancel = true;
+                            }
+                        });
+                    });
+                if do_cancel || !open {
+                    self.hex_confirm_open = false;
+                }
+                if do_apply {
+                    let edits = std::mem::take(&mut self.hex_staged);
+                    self.hex_applied = edits
+                        .iter()
+                        .filter(|e| e.original != e.new_value)
+                        .copied()
+                        .collect();
+                    self.hex_confirm_open = false;
+                    self.apply_hex_now(edits);
+                }
             }
         });
     }

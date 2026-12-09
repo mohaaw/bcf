@@ -94,7 +94,9 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Dell:** HDR BIOS/ME blobs, `.rcv` recovery images and PFS container entries
 - **HP:** SoftPaq (7z-SFX) → Winflash/BIOSUpdate payloads → AMI UCP `@AMI` modules, with BIOS family/version from `XXX_MMmm` names; ROM.CAB cabinets unpack offline (LZX cabinets are reported honestly as unsupported)
 - **Lenovo:** InnoSetup/Insyde wrapper detection with static payload scan; fwupd/LVFS `.cab` cabinets unpack to signed capsules
-- **AMI PFAT (BIOS Guard):** component extraction bounded to the descriptor BIOS-region size, nested PFAT and trailing OEM data — with a warning that merged components are not automatically a flashable image
+- **AMI PFAT (BIOS Guard):** component extraction bounded to the descriptor BIOS-region size, nested PFAT and trailing OEM data — with a warning that merged components are not automatically a flashable image. BIOS Guard script components get a read-only opcode/parameter listing (raw hex + an honest note when a script does not decode)
+- **Toshiba / Sony VAIO / Panasonic / Fujitsu:** COM-style and SFX/UPC-style update packages and Sony VAIO Package Manager containers are detected statically, sized by inner descriptor/volume validation, with honest "unsupported sub-format" notes where the payload is compressed
+- **Apple IM4P:** payloads split out by their IM4P header as named blobs; PBZX-compressed streams are detected and reported (no PBZX decoder is bundled)
 
 ### ⚖️ Compare & Report
 - **Byte-level comparison** of two images with region-aware difference map
@@ -122,7 +124,9 @@ These are standard OS protections for unsigned software. **Code signing certific
 | **Dual-chip split / combine** | Split at descriptor-region boundaries (not equal halves), per-region files, join two chip files |
 | **Descriptor rebuild** | Copy a donor/backup flash descriptor into a new file, with layout warnings |
 | **EC firmware v2** | KB9542 / ITE IT82xx/IT85xx candidates sized and 0xFF-padded to the EC region |
-| **Hex view** | Read-only byte view with region/volume/file overlay at any offset |
+| **Hex editor** | Click a byte, type a validated hex value (00–FF), stage edits, review every changed offset, then apply to the in-memory copy (revert per byte; saving writes a new file) — with the region/volume/file overlay at any offset |
+| **DMI transplant** | Copy identity fields (serial, UUID, SKU, asset tag…) from a second dump into a new copy — equal-length only, skipped fields listed, optional EC-side copy when the EC holds the old value |
+| **VSS store backup/restore** | Export a settings store (raw bytes + sidecar) and restore it into a target image at the same store offset, size-validated |
 
 ### 📚 Know Before You Flash (Built-in Reference)
 - **81 machine families** / 32 vendors: ThinkPad (incl. X1 Carbon G12/G13, T14 Gen 5/6), Latitude/Dell Pro, XPS 9440/9640, EliteBook X G1i/G1a, ZBook Fury G11, OMEN 16/17, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
@@ -283,7 +287,7 @@ source "$HOME/.cargo/env"
 # 4. Build release
 cargo build --release
 
-# 5. Run tests (76 unit tests)
+# 5. Run tests (90 unit tests)
 cargo test
 
 # 6. Run

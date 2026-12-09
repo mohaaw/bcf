@@ -957,6 +957,26 @@ pub fn wrap_two_lines(text: &str, max_chars: usize) -> (String, String) {
     (first.trim_end().to_string(), second)
 }
 
+/// Parse one hex byte typed in the hex editor: `FF`, `f`, `0x0A`.
+/// Exactly one or two hex digits (after an optional `0x`), so the result
+/// is always in the valid 0x00–0xFF range; anything else is rejected.
+pub fn parse_hex_byte(text: &str) -> Option<u8> {
+    let t = text.trim();
+    let digits = t
+        .strip_prefix("0x")
+        .or_else(|| t.strip_prefix("0X"))
+        .unwrap_or(t);
+    if digits.is_empty() || digits.len() > 2 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(digits, 16).ok()
+}
+
+/// Format one byte as two uppercase hex digits.
+pub fn format_hex_byte(b: u8) -> String {
+    format!("{b:02X}")
+}
+
 /// Parse a JEDEC flash ID typed as `EF 40 18`, `EF4018` or `ef-40-18`.
 pub fn parse_jedec(text: &str) -> Option<[u8; 3]> {
     let hex: String = text.chars().filter(|c| c.is_ascii_hexdigit()).collect();
@@ -1250,6 +1270,82 @@ pub fn hex_dump(ui: &mut Ui, data: &[u8], base: usize) {
     }
 }
 
+/// Editable hex view rows: each byte is a small clickable cell so the
+/// person can pick the byte they want to change. `selected` is the byte
+/// offset (absolute, in the whole image) currently picked, `staged` lists
+/// absolute offsets that have a pending (not yet applied) edit, and the
+/// return value is the absolute offset clicked this frame, if any.
+/// Changed/staged cells are drawn in the warning colour.
+pub fn hex_editor(
+    ui: &mut Ui,
+    data: &[u8],
+    base: usize,
+    selected: Option<usize>,
+    staged: &[usize],
+) -> Option<usize> {
+    let mut clicked: Option<usize> = None;
+    for (row_idx, row) in data.chunks(16).enumerate() {
+        let off = base + row_idx * 16;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.label(
+                RichText::new(format!("{off:08X}"))
+                    .font(FontId::monospace(10.5))
+                    .color(MUTED),
+            );
+            for i in 0..16 {
+                match row.get(i) {
+                    Some(b) => {
+                        let at = off + i;
+                        let is_sel = selected == Some(at);
+                        let is_staged = staged.contains(&at);
+                        let color = if is_staged {
+                            WARN
+                        } else if is_sel {
+                            ACCENT
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let label = RichText::new(format_hex_byte(*b))
+                            .font(FontId::monospace(10.5))
+                            .color(color);
+                        let resp = ui.add(egui::Label::new(label).sense(Sense::click()));
+                        if resp.clicked() {
+                            clicked = Some(at);
+                        }
+                        resp.on_hover_text(format!(
+                            "Offset 0x{at:08X} — click to select this byte"
+                        ));
+                    }
+                    None => {
+                        ui.label("   ");
+                    }
+                }
+                if i == 7 {
+                    ui.add_space(5.0);
+                }
+            }
+            ui.label(" ");
+            let ascii: String = row
+                .iter()
+                .map(|b| {
+                    if (0x20..=0x7Eu8).contains(b) {
+                        *b as char
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            ui.label(
+                RichText::new(format!("|{ascii}|"))
+                    .font(FontId::monospace(10.5))
+                    .color(MUTED),
+            );
+        });
+    }
+    clicked
+}
+
 #[cfg(test)]
 mod hex_tests {
     use super::*;
@@ -1275,6 +1371,21 @@ mod hex_tests {
             assert!(!ascii.is_empty());
         }
         assert_eq!(rows, 2);
+    }
+
+    #[test]
+    fn hex_byte_parsing_accepts_one_or_two_digits_only() {
+        assert_eq!(parse_hex_byte("FF"), Some(0xFF));
+        assert_eq!(parse_hex_byte("f"), Some(0x0F));
+        assert_eq!(parse_hex_byte(" 0x0A "), Some(0x0A));
+        assert_eq!(parse_hex_byte("00"), Some(0));
+        assert_eq!(parse_hex_byte(""), None);
+        assert_eq!(parse_hex_byte("100"), None);
+        assert_eq!(parse_hex_byte("GG"), None);
+        assert_eq!(parse_hex_byte("0x"), None);
+        assert_eq!(parse_hex_byte("-1"), None);
+        assert_eq!(format_hex_byte(0xAB), "AB");
+        assert_eq!(format_hex_byte(0x05), "05");
     }
 }
 

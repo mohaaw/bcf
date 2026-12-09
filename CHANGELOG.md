@@ -54,7 +54,35 @@ Implements the findings in `docs/research/upgrade-2026-hp-dell-lenovo-me.md`
 - Four new guides (Sure Start, Dell BIOS_IMG.rcv recovery, LVFS/fwupd
   capsules, CSME 16–21) and glossary terms (PFAT, BIOS Guard, DUP, LVFS,
   BID, CSME, Sure Start, VSS).
-- Tests: 76 unit tests (up from 47), all with synthetic fixtures.
+- Editable hex view: click a byte, type a validated hex value (00–FF),
+  stage edits, then review a confirmation list of every changed offset
+  (with a protected-platform acknowledgement) before applying. Edits land
+  on the in-memory copy only, are logged like other edits, can be reverted
+  per byte, and are saved as a new file. The region/volume/file overlay
+  stays.
+- DMI transplant: parse identity fields (serial, UUID, product/SKU,
+  asset tag…) from a second source dump and copy the picked fields into
+  a new copy of the open image — equal-length only, mismatches skipped
+  and shown in a before/after table. When the target has a detectable
+  EC region holding the old value, the same copy is offered EC-side.
+  The source file is never modified.
+- VSS store backup/restore: export a parsed variable store (raw bytes +
+  sidecar recording its offset/size) and restore it into a target image
+  at the same store offset, size-validated (mismatches are refused),
+  keeping the owned-hardware warnings.
+- More vendor packages, still static (never executed): Toshiba
+  COM-style update utilities, Sony VAIO Package Manager containers,
+  Panasonic and Fujitsu SFX/UPC-style packages — marker-detected with
+  firmware-validated sizing and honest unsupported-sub-format notes.
+- Apple IM4P splitting: payloads located by their IM4P header and
+  offered as named blobs. PBZX-compressed streams are detected and
+  reported as not decoded (no PBZX decoder is bundled). Apple serial
+  display is unchanged.
+- Intel BIOS Guard script listing: PFAT script components are decoded
+  into a read-only opcode/parameter listing on the Stock screen; a
+  script that does not validate is shown as raw hex with a "script not
+  decoded" note. No script editing or re-signing.
+- Tests: 90 unit tests (up from 76), all with synthetic fixtures.
 
 ## 1.2.0 — the any-BIOS edition
 

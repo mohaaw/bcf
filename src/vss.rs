@@ -241,6 +241,179 @@ pub fn variables(img: &FirmwareImage) -> Vec<VssEntry> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Store export / restore (backup of the user's own settings store)
+// ---------------------------------------------------------------------------
+
+/// Export one parsed store: the raw store bytes plus a small text sidecar
+/// (offset, size and variable names) the restore step reads back. The
+/// store bytes are exactly the declared store region, header included.
+pub fn export_store(data: &[u8], store: &VssStore) -> (Vec<u8>, String) {
+    let end = (store.offset + store.size).min(data.len());
+    let bytes = if store.offset < end {
+        data[store.offset..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut sidecar = String::from("BCF-VSS-STORE 1\n");
+    sidecar.push_str(&format!("store_offset=0x{:08X}\n", store.offset));
+    sidecar.push_str(&format!("store_size={}\n", store.size));
+    sidecar.push_str(&format!("entries={}\n", store.entries.len()));
+    for e in &store.entries {
+        sidecar.push_str(&format!("entry={}\n", e.name));
+    }
+    (bytes, sidecar)
+}
+
+/// Read `(store_offset, store_size)` back from an export sidecar.
+pub fn parse_sidecar(text: &str) -> Option<(usize, usize)> {
+    let (mut off, mut size) = (None, None);
+    for line in text.lines() {
+        if let Some(v) = line.trim().strip_prefix("store_offset=") {
+            let v = v.trim();
+            off = v
+                .strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .and_then(|h| usize::from_str_radix(h, 16).ok())
+                .or_else(|| v.parse().ok());
+        } else if let Some(v) = line.trim().strip_prefix("store_size=") {
+            size = v.trim().parse().ok();
+        }
+    }
+    Some((off?, size?))
+}
+
+/// Restore a previously exported raw store into a copy of `target`.
+/// The restore lands at the same store offset recorded in the sidecar
+/// when one is given (and that offset must hold a store of exactly the
+/// same size); without a sidecar offset, the first same-size store in
+/// the target is used and the moved offset is warned about. A size
+/// mismatch is always refused with an unchanged outcome.
+pub fn import_store(
+    target: &FirmwareImage,
+    store_bytes: &[u8],
+    expected_offset: Option<usize>,
+) -> Outcome {
+    let stores = parse_image(target);
+    let mut warnings: Vec<String> = vec![
+        "This is a backup/restore of your own settings store. Settings held in a second store or chip are not affected; compare before writing."
+            .to_string(),
+    ];
+    if !target.protections.is_empty() {
+        warnings.push(format!(
+            "Protected-platform markers are present ({}): the firmware's own protection may reject or revert a restored store.",
+            target.protections.join(", ")
+        ));
+    }
+    if stores.is_empty() {
+        return Outcome {
+            data: target.data.clone(),
+            summary:
+                "No VSS variable store was found in the target image, so there is nowhere to restore a store into."
+                    .to_string(),
+            changes: Vec::new(),
+            warnings,
+            changed: false,
+        };
+    }
+    let describe = |s: &VssStore| format!("0x{:08X} ({} bytes)", s.offset, s.size);
+    let chosen: Option<&VssStore> = match expected_offset {
+        Some(off) => stores.iter().find(|s| s.offset == off),
+        None => stores.iter().find(|s| s.size == store_bytes.len()),
+    };
+    let Some(store) = chosen else {
+        let wanted = match expected_offset {
+            Some(off) => format!("a store at 0x{off:08X} holding {} bytes", store_bytes.len()),
+            None => format!("a {}-byte store", store_bytes.len()),
+        };
+        return Outcome {
+            data: target.data.clone(),
+            summary: format!(
+                "Could not restore: the target has {}. Found store(s): {}.",
+                wanted,
+                stores.iter().map(describe).collect::<Vec<_>>().join(", ")
+            ),
+            changes: Vec::new(),
+            warnings,
+            changed: false,
+        };
+    };
+    if store.size != store_bytes.len() {
+        warnings.push(format!(
+            "Size mismatch: exported store is {} bytes but the store at 0x{:08X} is {} bytes. Nothing was restored.",
+            store_bytes.len(),
+            store.offset,
+            store.size
+        ));
+        return Outcome {
+            data: target.data.clone(),
+            summary: format!(
+                "Restore refused: size mismatch at the store at 0x{:08X}.",
+                store.offset
+            ),
+            changes: Vec::new(),
+            warnings,
+            changed: false,
+        };
+    }
+    if expected_offset.is_some() && expected_offset != Some(store.offset) {
+        warnings.push(format!(
+            "The exported store came from 0x{:08X}; it is being restored at 0x{:08X} (the same-size store in this image).",
+            expected_offset.unwrap_or(0),
+            store.offset
+        ));
+    }
+    if !img_is_supported_store_export(store_bytes) {
+        warnings.push(
+            "The exported bytes do not parse as a VSS store themselves; restored anyway because sizes match — inspect the result before writing."
+                .to_string(),
+        );
+    }
+    let mut data = target.data.clone();
+    let end = store.offset + store.size;
+    if end > data.len() {
+        return Outcome {
+            data: target.data.clone(),
+            summary: "The target store runs past the end of the image; nothing was restored."
+                .to_string(),
+            changes: Vec::new(),
+            warnings,
+            changed: false,
+        };
+    }
+    let unchanged = data[store.offset..end] == store_bytes[..];
+    data[store.offset..end].copy_from_slice(store_bytes);
+    Outcome {
+        summary: if unchanged {
+            format!(
+                "The store at 0x{:08X} already matched the exported backup; nothing changed.",
+                store.offset
+            )
+        } else {
+            format!(
+                "Restored the {}-byte settings store at 0x{:08X} from the exported backup into a copy.",
+                store.size, store.offset
+            )
+        },
+        data,
+        changes: if unchanged {
+            Vec::new()
+        } else {
+            vec![Change {
+                offset: store.offset,
+                length: store.size,
+                note: "Restored exported VSS store".to_string(),
+            }]
+        },
+        warnings,
+        changed: !unchanged,
+    }
+}
+
+fn img_is_supported_store_export(bytes: &[u8]) -> bool {
+    !parse(bytes).is_empty()
+}
+
 /// Clear the named variable(s) (case-insensitive exact name match) in a
 /// copy of the image: mark the entry deleted and erase its value bytes.
 /// Returns an unchanged outcome with an honest explanation when the
@@ -318,7 +491,7 @@ mod tests {
         d[at + 0x14] = 1; // format
         d[at + 0x15] = 0x5A; // state (healthy-ish)
         let mut entries: Vec<u8> = Vec::new();
-        let mut entry = |entries: &mut Vec<u8>, name: &str, value: &[u8]| {
+        let entry = |entries: &mut Vec<u8>, name: &str, value: &[u8]| {
             // UTF-16LE without a trailing terminator unit.
             let name_bytes: Vec<u8> = name
                 .chars()
@@ -387,6 +560,37 @@ mod tests {
             &out.data[setup.data_offset..setup.data_offset + 4],
             &[1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn export_import_round_trips_a_store() {
+        let mut d = synthetic();
+        let stores = parse(&d);
+        let (bytes, sidecar) = export_store(&d, &stores[0]);
+        assert_eq!(bytes.len(), stores[0].size);
+        assert_eq!(parse_sidecar(&sidecar), Some((0x1000, stores[0].size)));
+        // Target: same store, different values.
+        d[0x1000 + 0x1C + 0x20 + 10] = 0x42; // inside first entry's data area
+        let img = crate::firmware::analyze(Path::new("t.bin"), d);
+        let out = import_store(&img, &bytes, Some(0x1000));
+        assert!(out.changed, "{}", out.summary);
+        assert_eq!(&out.data[0x1000..0x1000 + bytes.len()], &bytes[..]);
+        assert!(out.changes.iter().any(|c| c.offset == 0x1000));
+    }
+
+    #[test]
+    fn import_refuses_size_mismatch() {
+        let d = synthetic();
+        let img = crate::firmware::analyze(Path::new("t.bin"), d);
+        let out = import_store(&img, &[0xAAu8; 32], Some(0x1000));
+        assert!(!out.changed);
+        assert!(out.warnings.iter().any(|w| w.contains("Size mismatch")));
+        // Wrong offset is refused too.
+        let stores = parse(&img.data);
+        let (bytes, _) = export_store(&img.data, &stores[0]);
+        let out = import_store(&img, &bytes, Some(0x8000));
+        assert!(!out.changed);
+        assert!(out.summary.contains("Could not restore"));
     }
 
     #[test]

@@ -337,6 +337,146 @@ pub fn parse_all(data: &[u8], bios_bound: Option<usize>) -> Vec<PfatImage> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Intel BIOS Guard script listing (read-only)
+// ---------------------------------------------------------------------------
+
+/// One decoded BIOS Guard script command: an opcode word plus its
+/// parameter words, exactly as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardOp {
+    /// Absolute offset of the opcode word in the source data.
+    pub offset: usize,
+    pub opcode: u32,
+    pub params: Vec<u32>,
+}
+
+impl GuardOp {
+    /// Short mnemonic for the very small set of opcodes we label;
+    /// everything else is shown numerically so nothing is guessed at.
+    pub fn mnemonic(&self) -> String {
+        match self.opcode {
+            0 => "NOP".to_string(),
+            op => format!("OP(op=0x{op:08X})"),
+        }
+    }
+}
+
+/// The decoded (or honestly undecodable) script found in one PFAT
+/// component. `decoded` false means `note` explains why and the caller
+/// should show the raw bytes instead of an opcode listing.
+#[derive(Clone, Debug)]
+pub struct GuardScript {
+    pub component_name: String,
+    /// Absolute offset of the script component in the source data.
+    pub offset: usize,
+    pub len: usize,
+    pub ops: Vec<GuardOp>,
+    pub decoded: bool,
+    pub note: String,
+}
+
+/// Decode a BIOS Guard script body: a command-count word followed by
+/// commands of the form `[opcode u32][parameter-count u32][params…]`
+/// (all little-endian). Validation is strict — a plausible count whose
+/// commands do not land inside the body exactly is reported as
+/// undecodable rather than guessed at. Opcode *meanings* beyond NOP/0
+/// are not asserted: parameters are shown exactly as stored.
+pub fn decode_guard_script(bytes: &[u8], base_offset: usize) -> (Vec<GuardOp>, bool, String) {
+    let rd = |o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(o..o + 4)?.try_into().ok()?))
+    };
+    let Some(count) = rd(0) else {
+        return (
+            Vec::new(),
+            false,
+            "script is shorter than its header".to_string(),
+        );
+    };
+    if count == 0 || count > 4096 {
+        return (
+            Vec::new(),
+            false,
+            format!("script not decoded: implausible command count {count}"),
+        );
+    }
+    let mut ops = Vec::new();
+    // Per command: [opcode][nparams][params…], right after the count word.
+    let mut pos = 4usize;
+    for _ in 0..count {
+        let (Some(opcode), Some(nparams)) = (rd(pos), rd(pos + 4)) else {
+            return (
+                Vec::new(),
+                false,
+                "script not decoded: a command runs past the end of the component".to_string(),
+            );
+        };
+        if nparams > 16 {
+            return (
+                Vec::new(),
+                false,
+                format!("script not decoded: command at +0x{pos:X} claims {nparams} parameters"),
+            );
+        }
+        let params_at = pos + 8;
+        let end = params_at + nparams as usize * 4;
+        if end > bytes.len() {
+            return (
+                Vec::new(),
+                false,
+                "script not decoded: parameters run past the end of the component".to_string(),
+            );
+        }
+        let params: Vec<u32> = (0..nparams as usize)
+            .map(|i| rd(params_at + i * 4).unwrap_or(0))
+            .collect();
+        ops.push(GuardOp {
+            offset: base_offset + pos,
+            opcode,
+            params,
+        });
+        pos = end;
+    }
+    (ops, true, format!("{count} command(s) decoded"))
+}
+
+/// Find BIOS Guard script components inside parsed PFAT images and
+/// decode each one for the read-only listing. A component counts as a
+/// script when its configured file name says so (`…SCRIPT…`); anything
+/// undecodable still comes back with `decoded: false` and a note.
+pub fn guard_scripts(data: &[u8], images: &[PfatImage]) -> Vec<GuardScript> {
+    let mut out = Vec::new();
+    for img in images {
+        for comp in &img.components {
+            if comp.nested {
+                continue;
+            }
+            let upper = comp.name.to_ascii_uppercase();
+            if !(upper.contains("SCRIPT")
+                || upper.contains("BIOS_GUARD")
+                || upper.contains("GUARD"))
+            {
+                continue;
+            }
+            let end = (comp.offset + comp.len).min(data.len());
+            if comp.offset >= end {
+                continue;
+            }
+            let slice = &data[comp.offset..end];
+            let (ops, decoded, note) = decode_guard_script(slice, comp.offset);
+            out.push(GuardScript {
+                component_name: comp.name.clone(),
+                offset: comp.offset,
+                len: comp.len,
+                ops,
+                decoded,
+                note,
+            });
+        }
+    }
+    out
+}
+
 pub fn contains_pfat(data: &[u8]) -> bool {
     data.windows(PFAT_SIGNATURE.len())
         .any(|w| w == PFAT_SIGNATURE)
@@ -360,7 +500,7 @@ mod tests {
         if pos % 4 != 0 {
             pos += 4 - (pos % 4);
         }
-        let mut section = |d: &mut Vec<u8>, pos: usize, rev: u32, payload: &[u8]| -> usize {
+        let section = |d: &mut Vec<u8>, pos: usize, rev: u32, payload: &[u8]| -> usize {
             d[pos..pos + 4].copy_from_slice(&rev.to_le_bytes());
             let plat = b"DellExamplePlt!\0";
             d[pos + 4..pos + 4 + 16].copy_from_slice(&plat[..16]);
@@ -412,6 +552,48 @@ mod tests {
             .expect("main component");
         assert_eq!(main.len, 0x800);
         assert!(main.bounded);
+    }
+
+    fn script_bytes() -> Vec<u8> {
+        // count=2; [op=1, params 0x11111111, 0x22222222], [op=0, no params]
+        let mut b = Vec::new();
+        for w in [2u32, 1, 2, 0x1111_1111, 0x2222_2222, 0, 0] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn guard_script_decodes_opcodes_and_params() {
+        let (ops, decoded, note) = decode_guard_script(&script_bytes(), 0x1000);
+        assert!(decoded, "{note}");
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].offset, 0x1004);
+        assert_eq!(ops[0].opcode, 1);
+        assert_eq!(ops[0].params, vec![0x1111_1111, 0x2222_2222]);
+        assert_eq!(ops[0].mnemonic(), "OP(op=0x00000001)");
+        assert_eq!(ops[1].opcode, 0);
+        assert_eq!(ops[1].mnemonic(), "NOP");
+        assert!(ops[1].params.is_empty());
+    }
+
+    #[test]
+    fn guard_script_undecodable_input_is_reported_honestly() {
+        // Absurd count, and a truncated command stream.
+        let mut bad = Vec::new();
+        bad.extend_from_slice(&999_999u32.to_le_bytes());
+        let (_, decoded, note) = decode_guard_script(&bad, 0);
+        assert!(!decoded);
+        assert!(note.contains("not decoded"), "{note}");
+        let mut trunc = Vec::new();
+        for w in [1u32, 5, 9, 1] {
+            trunc.extend_from_slice(&w.to_le_bytes());
+        }
+        let (_, decoded, note) = decode_guard_script(&trunc, 0);
+        assert!(!decoded);
+        assert!(note.contains("past the end"), "{note}");
+        let (_, decoded, _) = decode_guard_script(&[], 0);
+        assert!(!decoded);
     }
 
     #[test]

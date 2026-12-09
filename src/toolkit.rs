@@ -732,6 +732,128 @@ pub fn unpack_cabinet_at(data: &[u8], at: usize) -> Result<Vec<CabinetFile>, Str
     Ok(files)
 }
 
+// ---------------------------------------------------------------------------
+// More vendor packages: Toshiba / Sony VAIO / Panasonic / Fujitsu (static)
+// ---------------------------------------------------------------------------
+//
+// These families ship DOS/Windows update utilities whose inner layouts
+// vary by model and are not fully documented, so detection is by vendor
+// marker string plus firmware validation: a marker only becomes a sized
+// candidate when a descriptor, firmware volume or capsule is present
+// inside the bounded span (the inner candidates are then listed by the
+// main scan below, which is the recursive payload scan). When no
+// firmware validates inside, the container is still reported with an
+// honest "unsupported sub-format" note instead of a guessed size.
+// Nothing is ever executed.
+
+fn slice_has_firmware(data: &[u8], start: usize, end: usize) -> bool {
+    let end = end.min(data.len());
+    if start >= end {
+        return false;
+    }
+    let slice = &data[start..end];
+    slice.windows(4).any(|w| w == DESC_SIG)
+        || slice.windows(4).any(|w| w == b"_FVH")
+        || CAPSULE_GUIDS
+            .iter()
+            .any(|g| slice.windows(16).any(|w| w == &g[..]))
+}
+
+/// Start of the update executable a marker belongs to: the nearest `MZ`
+/// at or before the marker (within a small window), else the marker.
+fn mz_start_before(data: &[u8], at: usize, window: usize) -> usize {
+    let lo = at.saturating_sub(window);
+    find_all(&data[lo..at.min(data.len())], b"MZ")
+        .into_iter()
+        .last()
+        .map(|rel| lo + rel)
+        .unwrap_or(at)
+}
+
+fn vendor_marker_blobs(data: &[u8], markers: &[&[u8]], kind: &str, blurb: &str) -> Vec<Blob> {
+    let mut hits: Vec<usize> = Vec::new();
+    for m in markers {
+        hits.extend(find_all(data, m));
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    let mut out = Vec::new();
+    for &at in &hits {
+        let start = mz_start_before(data, at, 0x4000);
+        let mut bounds: Vec<usize> = vec![data.len()];
+        if let Some(end) = descriptor_bound_end(data, at) {
+            bounds.push(end);
+        }
+        for other in &hits {
+            if *other > at {
+                bounds.push(*other);
+            }
+        }
+        let end = *bounds
+            .iter()
+            .filter(|b| **b > start)
+            .min()
+            .unwrap_or(&data.len());
+        let len = end.saturating_sub(start);
+        if len < 0x400 {
+            continue;
+        }
+        let detail = if slice_has_firmware(data, start, end) {
+            format!(
+                "{blurb} Payload sized to the next marker or descriptor bound; inner descriptor/volume/capsule candidates inside it are listed separately. Nothing was executed."
+            )
+        } else {
+            format!(
+                "{blurb} Container marker detected, but no descriptor, firmware volume or capsule validated inside it — the inner payload is compressed or in another sub-format (unsupported here) and was not decoded. Nothing was executed."
+            )
+        };
+        out.push(Blob {
+            offset: start,
+            len,
+            kind: kind.to_string(),
+            detail,
+        });
+    }
+    out
+}
+
+/// Sony VAIO Package Manager containers: a `VAIO` marker with
+/// `Package Manager` in the same neighbourhood, sized like the other
+/// vendor markers above.
+fn sony_vaio_blobs(data: &[u8]) -> Vec<Blob> {
+    let mut out = Vec::new();
+    for at in find_all(data, b"VAIO") {
+        let lo = at.saturating_sub(0x2000);
+        let hi = (at + 0x2000).min(data.len());
+        if find_all(&data[lo..hi], b"Package Manager").is_empty()
+            && find_all(&data[lo..hi], b"VAIO Package Manager").is_empty()
+        {
+            continue;
+        }
+        let start = mz_start_before(data, at, 0x4000);
+        let mut end = data.len();
+        if let Some(bound) = descriptor_bound_end(data, at) {
+            end = end.min(bound);
+        }
+        let len = end.saturating_sub(start);
+        if len < 0x400 {
+            continue;
+        }
+        let detail = if slice_has_firmware(data, start, end) {
+            "Sony VAIO Package Manager container detected statically; inner firmware candidates are listed separately. Nothing was executed."
+        } else {
+            "Sony VAIO Package Manager container detected statically, but no descriptor, firmware volume or capsule validated inside — the inner payload sub-format is unsupported here and was not decoded. Nothing was executed."
+        };
+        out.push(Blob {
+            offset: start,
+            len,
+            kind: "Sony VAIO package (Package Manager container)".to_string(),
+            detail: detail.to_string(),
+        });
+    }
+    out
+}
+
 /// Find every firmware image and package container inside a file the user
 /// opened. This is how a vendor `.exe` or update package is turned into a raw
 /// image without running it.
@@ -999,6 +1121,74 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
         }
     }
 
+    // Toshiba COM-style update utilities, Sony VAIO Package Manager,
+    // Panasonic and Fujitsu (SFX/UPC-style) packages: vendor-marker
+    // detection with firmware-validated sizing (see helpers above). The
+    // plain descriptor/FV/capsule scan at the top of this function is
+    // the recursive payload scan for everything inside them.
+    out.extend(vendor_marker_blobs(
+        data,
+        &[b"TOSHIBA", b"Toshiba"],
+        "Toshiba update package (BIOS update utility)",
+        "Toshiba marker in a DOS COM/EXE-style update utility.",
+    ));
+    out.extend(sony_vaio_blobs(data));
+    out.extend(vendor_marker_blobs(
+        data,
+        &[b"Panasonic"],
+        "Panasonic update package (SFX/UPC-style)",
+        "Panasonic marker in an update package.",
+    ));
+    out.extend(vendor_marker_blobs(
+        data,
+        &[b"FUJITSU", b"Fujitsu"],
+        "Fujitsu update package (SFX/UPC-style)",
+        "Fujitsu marker in an update package.",
+    ));
+
+    // Apple IM4P payloads (split statically) and PBZX streams
+    // (detected, honestly not decoded — no PBZX decoder in BCF).
+    for p in crate::apple::parse_im4p(data) {
+        let type_label = if p.fourcc.is_empty() {
+            "unknown type".to_string()
+        } else {
+            p.fourcc.clone()
+        };
+        out.push(Blob {
+            offset: p.offset,
+            len: p.total_len,
+            kind: format!("Apple IM4P container ({type_label})"),
+            detail: format!(
+                "IM4P header at 0x{:08X}, total {}.{} Nothing was executed.",
+                p.offset,
+                firmware::format_size(p.total_len),
+                if p.description.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Description: {}.", p.description)
+                }
+            ),
+        });
+        out.push(Blob {
+            offset: p.payload_offset,
+            len: p.payload_len,
+            kind: format!("Apple IM4P payload ({type_label})"),
+            detail:
+                "Payload bytes after the 0x2C IM4P header — save this candidate or open it to inspect the firmware it carries."
+                    .to_string(),
+        });
+    }
+    for at in crate::apple::find_pbzx(data) {
+        out.push(Blob {
+            offset: at,
+            len: data.len() - at,
+            kind: "Apple PBZX compressed stream".to_string(),
+            detail:
+                "PBZX chunked compression detected — BCF has no PBZX decoder, so this payload was not decoded. Decompress it with an Apple OTA/pbzx tool first, then scan the result."
+                    .to_string(),
+        });
+    }
+
     // Drop exact duplicates and nested copies of a larger candidate, then sort.
     out.sort_by(|a, b| a.offset.cmp(&b.offset).then(b.len.cmp(&a.len)));
     let mut dedup: Vec<Blob> = Vec::new();
@@ -1006,7 +1196,10 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
         if b.len == 0 || b.end() > data.len() {
             continue;
         }
-        if dedup.iter().any(|x| x.offset == b.offset && x.len == b.len) {
+        if dedup
+            .iter()
+            .any(|x| x.offset == b.offset && x.len == b.len && x.kind == b.kind)
+        {
             continue;
         }
         dedup.push(b);
@@ -1778,6 +1971,231 @@ pub fn find_identity(img: &FirmwareImage) -> Vec<Identity> {
 }
 
 // ---------------------------------------------------------------------------
+// DMI transplant: copy identity fields source -> target (equal length)
+// ---------------------------------------------------------------------------
+
+/// The byte range of the embedded-controller firmware in an image, when
+/// one can be detected: the descriptor EC region first, then an EC v2
+/// candidate, then the EC side of a split candidate.
+pub fn ec_region_range(img: &FirmwareImage) -> Option<(usize, usize)> {
+    if let Some(r) = img.regions.iter().find(|r| r.index == 7) {
+        return Some((r.start, r.end.min(img.data.len())));
+    }
+    if let Some(c) = ec_candidates_v2(img).into_iter().next() {
+        let end = (c.offset + c.len).min(img.data.len());
+        if c.offset < end {
+            return Some((c.offset, end));
+        }
+    }
+    if let Some(s) = split_ec(img).into_iter().next() {
+        if s.ec_start < s.ec_end {
+            return Some((s.ec_start, s.ec_end.min(img.data.len())));
+        }
+    }
+    None
+}
+
+/// Offsets inside the target's EC region holding exactly `needle`
+/// (the target's current value of a field) — the EC-side spots an
+/// equal-length source value can be copied into.
+pub fn ec_identity_hits(img: &FirmwareImage, needle: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    if needle.is_empty() {
+        return out;
+    }
+    let Some((start, end)) = ec_region_range(img) else {
+        return out;
+    };
+    let slice = &img.data[start..end.min(img.data.len())];
+    for rel in find_all(slice, needle) {
+        out.push(start + rel);
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// One row of the before/after table for a transplant.
+#[derive(Clone, Debug)]
+pub struct TransplantRow {
+    pub label: String,
+    pub field_id: String,
+    pub source_value: String,
+    pub target_before: String,
+    pub target_after: String,
+    /// Human status: copied, skipped (lengths differ), not found, …
+    pub status: String,
+    /// EC-side spots that were also copied (0 when the EC copy was not
+    /// chosen or no EC spot held the target value).
+    pub ec_copied: usize,
+}
+
+fn field_raw<'a>(data: &'a [u8], f: &crate::smbios::IdentityField) -> &'a [u8] {
+    let end = (f.byte_offset + f.byte_len).min(data.len());
+    if f.byte_offset < end {
+        &data[f.byte_offset..end]
+    } else {
+        &[]
+    }
+}
+
+/// Copy picked identity fields from a source dump into a *new* copy of
+/// the target image. Only equal-length fields are copied (in place,
+/// same size); a field whose source and target lengths differ is
+/// skipped and reported. The opened source file is never modified —
+/// the source is read-only input here. When `ec_picked` contains a
+/// field id and the target EC region holds the target's current value,
+/// the source value is written there too.
+pub fn transplant_dmi(
+    source: &[u8],
+    target: &FirmwareImage,
+    picked: &[String],
+    ec_picked: &[String],
+) -> (Outcome, Vec<TransplantRow>) {
+    let source_fields = crate::smbios::parse(source)
+        .map(|info| crate::smbios::identity_fields(source, &info))
+        .unwrap_or_default();
+    let target_fields = crate::smbios::parse(&target.data)
+        .map(|info| crate::smbios::identity_fields(&target.data, &info))
+        .unwrap_or_default();
+
+    let mut data = target.data.clone();
+    let mut changes: Vec<Change> = Vec::new();
+    let mut rows: Vec<TransplantRow> = Vec::new();
+    let mut copied = 0usize;
+    let mut skipped = 0usize;
+
+    for id in picked {
+        let src = source_fields.iter().find(|f| &f.id == id);
+        let tgt = target_fields.iter().find(|f| &f.id == id);
+        let (Some(src), Some(tgt)) = (src, tgt) else {
+            let label = src
+                .map(|f| f.label.clone())
+                .or_else(|| tgt.map(|f| f.label.clone()))
+                .unwrap_or_else(|| id.clone());
+            rows.push(TransplantRow {
+                label,
+                field_id: id.clone(),
+                source_value: src.map(|f| f.value.clone()).unwrap_or_default(),
+                target_before: tgt.map(|f| f.value.clone()).unwrap_or_default(),
+                target_after: tgt.map(|f| f.value.clone()).unwrap_or_default(),
+                status: if src.is_none() {
+                    "Skipped — not found in the source dump".to_string()
+                } else {
+                    "Skipped — not found in this image".to_string()
+                },
+                ec_copied: 0,
+            });
+            skipped += 1;
+            continue;
+        };
+        if src.byte_len != tgt.byte_len {
+            rows.push(TransplantRow {
+                label: tgt.label.clone(),
+                field_id: id.clone(),
+                source_value: src.value.clone(),
+                target_before: tgt.value.clone(),
+                target_after: tgt.value.clone(),
+                status: format!(
+                    "Skipped — lengths differ (source {} bytes, this image {} bytes); equal-length copies only",
+                    src.byte_len, tgt.byte_len
+                ),
+                ec_copied: 0,
+            });
+            skipped += 1;
+            continue;
+        }
+        let src_bytes = field_raw(source, src).to_vec();
+        let tgt_bytes = field_raw(&target.data, tgt).to_vec();
+        let end = tgt.byte_offset + tgt.byte_len;
+        if src_bytes.len() != tgt.byte_len || end > data.len() {
+            rows.push(TransplantRow {
+                label: tgt.label.clone(),
+                field_id: id.clone(),
+                source_value: src.value.clone(),
+                target_before: tgt.value.clone(),
+                target_after: tgt.value.clone(),
+                status: "Skipped — field runs past the end of the image".to_string(),
+                ec_copied: 0,
+            });
+            skipped += 1;
+            continue;
+        }
+        let mut ec_copied = 0usize;
+        if src_bytes != tgt_bytes {
+            data[tgt.byte_offset..end].copy_from_slice(&src_bytes);
+            changes.push(Change {
+                offset: tgt.byte_offset,
+                length: tgt.byte_len,
+                note: format!("Copied {} from the source dump", tgt.label),
+            });
+            copied += 1;
+            // EC-side sync: same equal-length copy wherever the target
+            // EC region holds the target's current value.
+            if ec_picked.contains(id) {
+                for hit in ec_identity_hits(target, &tgt_bytes) {
+                    if hit + src_bytes.len() <= data.len() {
+                        data[hit..hit + src_bytes.len()].copy_from_slice(&src_bytes);
+                        changes.push(Change {
+                            offset: hit,
+                            length: src_bytes.len(),
+                            note: format!("Copied {} into the EC-side copy as well", tgt.label),
+                        });
+                        ec_copied += 1;
+                    }
+                }
+            }
+        }
+        rows.push(TransplantRow {
+            label: tgt.label.clone(),
+            field_id: id.clone(),
+            source_value: src.value.clone(),
+            target_before: tgt.value.clone(),
+            target_after: src.value.clone(),
+            status: if src_bytes == tgt_bytes {
+                "Already the same — nothing to copy".to_string()
+            } else if ec_copied > 0 {
+                format!("Copied (+ {ec_copied} EC-side spot(s))")
+            } else {
+                "Copied".to_string()
+            },
+            ec_copied,
+        });
+    }
+
+    let mut warnings: Vec<String> = vec![
+        "Identity fields copied from another dump must belong to hardware you own or service. A transplanted serial/UUID that disagrees with the board's own markings can fail warranty or activation checks."
+            .to_string(),
+        "Only this new copy was changed; the source dump and the opened file are untouched. Compare before writing."
+            .to_string(),
+    ];
+    if !target.protections.is_empty() {
+        warnings.push(format!(
+            "Protected-platform markers are present ({}): the firmware's own protection may reject or revert identity changes.",
+            target.protections.join(", ")
+        ));
+    }
+    let changed = !changes.is_empty();
+    let outcome = Outcome {
+        summary: if changed {
+            format!(
+                "Copied {copied} identity field(s) from the source dump into a new image; {skipped} skipped. The opened file was not modified."
+            )
+        } else {
+            format!(
+                "Nothing was copied ({skipped} field(s) skipped). See the table for why each field was skipped."
+            )
+        },
+        data,
+        changes,
+        warnings,
+        changed,
+    };
+    (outcome, rows)
+}
+
+// ---------------------------------------------------------------------------
 // Matching against an update's layout
 // ---------------------------------------------------------------------------
 
@@ -1849,7 +2267,7 @@ mod tests {
     #[test]
     fn replace_region_accepts_a_full_donor() {
         // Build two images with the same descriptor and different BIOS bytes.
-        let mut mk = |fill: u8| {
+        let mk = |fill: u8| {
             let mut d = vec![0u8; 0x200000];
             d[0x10..0x14].copy_from_slice(&DESC_SIG);
             let flmap0: u32 = 0x40 | (1 << 16);
@@ -2107,6 +2525,157 @@ mod tests {
         assert_eq!(entry.offset, 0x10 + 0x58);
         assert_eq!(entry.len, 0x1000);
         assert!(blobs.iter().any(|b| b.kind.contains("Dell PFS container")));
+    }
+
+    #[test]
+    fn vendor_marker_packages_are_detected_statically() {
+        let mut d = vec![0u8; 0x12000];
+        d[0..2].copy_from_slice(b"MZ");
+        d[0x100..0x107].copy_from_slice(b"TOSHIBA");
+        // A firmware volume signature inside the Toshiba span validates it.
+        d[0x1000..0x1004].copy_from_slice(b"_FVH");
+        d[0x4000..0x4000 + 20].copy_from_slice(b"VAIO Package Manager");
+        d[0x8000..0x8009].copy_from_slice(b"Panasonic");
+        d[0xC000..0xC007].copy_from_slice(b"FUJITSU");
+        let blobs = find_blobs(&d);
+        assert!(
+            blobs
+                .iter()
+                .any(|b| b.kind.contains("Toshiba update package")),
+            "kinds: {:?}",
+            blobs.iter().map(|b| &b.kind).collect::<Vec<_>>()
+        );
+        assert!(blobs.iter().any(|b| b.kind.contains("Sony VAIO package")));
+        assert!(blobs
+            .iter()
+            .any(|b| b.kind.contains("Panasonic update package")));
+        let fujitsu = blobs
+            .iter()
+            .find(|b| b.kind.contains("Fujitsu update package"))
+            .expect("fujitsu blob");
+        // No firmware validates inside the Fujitsu span: honest note.
+        assert!(fujitsu.detail.contains("unsupported"), "{}", fujitsu.detail);
+    }
+
+    #[test]
+    fn apple_im4p_and_pbzx_blobs_are_reported() {
+        let mut d = vec![0xAAu8; 0x4000];
+        let at = 0x100usize;
+        d[at..at + 4].copy_from_slice(b"IM4P");
+        let total: u32 = 0x2C + 0x800;
+        d[at + 4..at + 8].copy_from_slice(&total.to_be_bytes());
+        d[at + 40..at + 44].copy_from_slice(b"ibec");
+        d[0x2000..0x2004].copy_from_slice(b"PBZX");
+        let blobs = find_blobs(&d);
+        let payload = blobs
+            .iter()
+            .find(|b| b.kind.contains("Apple IM4P payload"))
+            .expect("im4p payload blob");
+        assert_eq!(payload.offset, at + 0x2C);
+        assert_eq!(payload.len, 0x800);
+        let pbzx = blobs
+            .iter()
+            .find(|b| b.kind.contains("PBZX"))
+            .expect("pbzx blob");
+        assert!(pbzx.detail.contains("no PBZX decoder"), "{}", pbzx.detail);
+    }
+
+    fn smbios_dump(serial: &str, product: &str, uuid_fill: u8) -> Vec<u8> {
+        let mut d = vec![0u8; 0x10000];
+        // Type 0 at 0x1000 (formatted 6 + strings AMI/1.2).
+        let put_strs = |d: &mut Vec<u8>, mut p: usize, strs: &[&str]| {
+            for s in strs {
+                d[p..p + s.len()].copy_from_slice(s.as_bytes());
+                p += s.len();
+                d[p] = 0;
+                p += 1;
+            }
+            d[p] = 0;
+        };
+        d[0x1000] = 0;
+        d[0x1001] = 6;
+        d[0x1004] = 1;
+        d[0x1005] = 2;
+        put_strs(&mut d, 0x1006, &["AMI", "1.2"]);
+        // Type 1 right after type 0's strings, formatted length 0x1B.
+        let t1 = 0x100Fusize;
+        d[t1] = 1;
+        d[t1 + 1] = 0x1B;
+        d[t1 + 4] = 1; // manufacturer
+        d[t1 + 5] = 2; // product
+        d[t1 + 6] = 3; // version
+        d[t1 + 7] = 4; // serial
+        for i in 0..16 {
+            d[t1 + 8 + i] = uuid_fill;
+        }
+        put_strs(&mut d, t1 + 0x1B, &["Dell Inc.", product, "Rev A", serial]);
+        d
+    }
+
+    #[test]
+    fn transplant_copies_equal_length_fields_and_skips_longer_ones() {
+        let source = smbios_dump("SN-SRC1", "XPS 15", 0x22);
+        let target_data = smbios_dump("SN-TGT1", "XPS", 0x11);
+        let target = firmware_from(target_data);
+        let picked = vec![
+            "type1_serial#0".to_string(),
+            "type1_uuid#0".to_string(),
+            "type1_product#0".to_string(),
+        ];
+        let (out, rows) = transplant_dmi(&source, &target, &picked, &[]);
+        assert!(out.changed, "{}", out.summary);
+        let serial_row = rows.iter().find(|r| r.field_id.contains("serial")).unwrap();
+        assert_eq!(serial_row.target_before, "SN-TGT1");
+        assert_eq!(serial_row.target_after, "SN-SRC1");
+        assert_eq!(serial_row.status, "Copied");
+        // Copied bytes landed in the output; UUID too.
+        let off = target
+            .data
+            .windows(8)
+            .position(|w| w == b"SN-TGT1\0")
+            .expect("target serial offset");
+        assert_eq!(&out.data[off..off + 7], b"SN-SRC1");
+        let prod_off = target
+            .data
+            .windows(4)
+            .position(|w| w == b"XPS\0")
+            .expect("target product offset");
+        assert_eq!(&out.data[prod_off..prod_off + 4], b"XPS\0");
+        let prod_row = rows
+            .iter()
+            .find(|r| r.field_id.contains("product"))
+            .unwrap();
+        assert!(
+            prod_row.status.contains("lengths differ"),
+            "{}",
+            prod_row.status
+        );
+        let uuid_row = rows.iter().find(|r| r.field_id.contains("uuid")).unwrap();
+        assert_eq!(uuid_row.status, "Copied");
+        // Target image object itself is untouched.
+        assert_eq!(&target.data[off..off + 7], b"SN-TGT1");
+    }
+
+    #[test]
+    fn transplant_also_copies_into_ec_side_spots_when_chosen() {
+        let source = smbios_dump("SN-SRC1", "XPS", 0x22);
+        let mut target_data = smbios_dump("SN-TGT1", "XPS", 0x11);
+        // EC-side copy of the target serial, after an EC v2 signature.
+        target_data[0x8000..0x8006].copy_from_slice(b"KB9542");
+        target_data[0x8100..0x8107].copy_from_slice(b"SN-TGT1");
+        let target = firmware_from(target_data);
+        let picked = vec!["type1_serial#0".to_string()];
+        let (out, rows) =
+            transplant_dmi(&source, &target, &picked, &["type1_serial#0".to_string()]);
+        assert!(out.changed, "{}", out.summary);
+        assert_eq!(&out.data[0x8100..0x8107], b"SN-SRC1");
+        assert_eq!(rows[0].ec_copied, 1);
+        assert!(rows[0].status.contains("EC-side"), "{}", rows[0].status);
+        // Without choosing the EC copy, the EC spot keeps the old value.
+        let (out2, rows2) = transplant_dmi(&source, &target, &picked, &[]);
+        assert!(out2.changed);
+        assert_eq!(&out2.data[0x8100..0x8107], b"SN-TGT1");
+        assert_eq!(rows2[0].ec_copied, 0);
     }
 
     #[test]

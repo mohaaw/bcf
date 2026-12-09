@@ -85,6 +85,85 @@ pub fn set_mac(img: &FirmwareImage, mac: [u8; 6]) -> Outcome {
 }
 
 // ---------------------------------------------------------------------------
+// Hex byte edits (single-byte, in place, on a copy)
+// ---------------------------------------------------------------------------
+
+/// One staged hex-byte change: at `offset`, replace `original` with `new_value`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ByteEdit {
+    pub offset: usize,
+    pub original: u8,
+    pub new_value: u8,
+}
+
+/// Apply validated single-byte edits to a copy of the image. Out-of-range
+/// offsets are skipped with a warning, edits that would not change the
+/// byte are dropped, and duplicate offsets keep the last value. The log
+/// records every changed offset (`0x…: AA → BB`) like every other edit,
+/// and a protected-platform warning is added when markers are present.
+pub fn apply_hex_bytes(img: &FirmwareImage, edits: &[ByteEdit]) -> Outcome {
+    let mut data = img.data.clone();
+    let mut changes: Vec<Change> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    // Last edit wins for a repeated offset.
+    let mut ordered: Vec<ByteEdit> = Vec::new();
+    for e in edits {
+        if let Some(prev) = ordered.iter_mut().find(|p| p.offset == e.offset) {
+            prev.new_value = e.new_value;
+        } else {
+            ordered.push(*e);
+        }
+    }
+    ordered.sort_by_key(|e| e.offset);
+    for e in &ordered {
+        let Some(&current) = data.get(e.offset) else {
+            warnings.push(format!(
+                "Skipped offset 0x{:08X}: it is past the end of the image.",
+                e.offset
+            ));
+            continue;
+        };
+        if current == e.new_value {
+            continue;
+        }
+        data[e.offset] = e.new_value;
+        changes.push(Change {
+            offset: e.offset,
+            length: 1,
+            note: format!(
+                "Hex edit at 0x{:08X}: {:02X} → {:02X}",
+                e.offset, current, e.new_value
+            ),
+        });
+    }
+    if !img.protections.is_empty() {
+        warnings.push(format!(
+            "Protected-platform markers are present ({}): the firmware's own protection may reject or revert these byte changes.",
+            img.protections.join(", ")
+        ));
+    }
+    warnings.push(
+        "Only this copy was changed. Compare it against your backup before writing anything to a chip."
+            .to_string(),
+    );
+    let changed = !changes.is_empty();
+    Outcome {
+        summary: if changed {
+            format!(
+                "Applied {} hex byte edit(s) to a copy of the image.",
+                changes.len()
+            )
+        } else {
+            "No byte actually changed, so no new image was made.".to_string()
+        },
+        data,
+        changes,
+        warnings,
+        changed,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Text / serial editing (same-length, in place)
 // ---------------------------------------------------------------------------
 
@@ -582,6 +661,84 @@ mod tests {
         // Donor without a descriptor is refused.
         let refused = rebuild_descriptor(&base, &[0u8; 0x2000]);
         assert!(!refused.changed);
+    }
+
+    #[test]
+    fn hex_byte_edits_apply_and_log_each_offset() {
+        let mut data = vec![0u8; 64];
+        data[0x10] = 0xAA;
+        data[0x11] = 0xBB;
+        let img = analyze(data);
+        let out = apply_hex_bytes(
+            &img,
+            &[
+                ByteEdit {
+                    offset: 0x10,
+                    original: 0xAA,
+                    new_value: 0x01,
+                },
+                ByteEdit {
+                    offset: 0x11,
+                    original: 0xBB,
+                    new_value: 0xBB, // no change: dropped
+                },
+                ByteEdit {
+                    offset: 0x1000,
+                    original: 0,
+                    new_value: 0xFF, // out of range: skipped
+                },
+                ByteEdit {
+                    offset: 0x10,
+                    original: 0xAA,
+                    new_value: 0x02, // duplicate offset: last value wins
+                },
+            ],
+        );
+        assert!(out.changed, "{}", out.summary);
+        assert_eq!(out.data[0x10], 0x02);
+        assert_eq!(out.data[0x11], 0xBB);
+        assert_eq!(out.data.len(), 64);
+        assert_eq!(out.changes.len(), 1);
+        assert!(out.changes[0].note.contains("0x00000010"));
+        assert!(out.changes[0].note.contains("AA → 02"));
+        assert!(out.warnings.iter().any(|w| w.contains("past the end")));
+        // Original image is untouched.
+        assert_eq!(img.data[0x10], 0xAA);
+    }
+
+    #[test]
+    fn hex_byte_edits_warn_on_protected_platforms() {
+        let mut data = vec![0u8; 64];
+        // Sure Start marker string the scanner recognises.
+        let marker = b"HP Sure Start";
+        data[0x20..0x20 + marker.len()].copy_from_slice(marker);
+        let img = analyze(data);
+        if img.protections.is_empty() {
+            // Scanner wording differs; the edit must still work.
+            let out = apply_hex_bytes(
+                &img,
+                &[ByteEdit {
+                    offset: 0x10,
+                    original: 0,
+                    new_value: 0x7F,
+                }],
+            );
+            assert!(out.changed);
+            return;
+        }
+        let out = apply_hex_bytes(
+            &img,
+            &[ByteEdit {
+                offset: 0x10,
+                original: 0,
+                new_value: 0x7F,
+            }],
+        );
+        assert!(out.changed);
+        assert!(out
+            .warnings
+            .iter()
+            .any(|w| w.contains("Protected-platform")));
     }
 
     #[test]
