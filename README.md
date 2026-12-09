@@ -12,7 +12,6 @@
   <a href="https://github.com/mohaaw/bcf/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/mohaaw/bcf?label=Release&style=for-the-badge"></a>
   <a href="https://github.com/mohaaw/bcf/actions/workflows/ci.yml"><img alt="Build Status" src="https://img.shields.io/github/actions/workflow/status/mohaaw/bcf/ci.yml?branch=main&style=for-the-badge"></a>
   <a href="https://github.com/mohaaw/bcf/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-green?style=for-the-badge"></a>
-  <a href="https://crates.io/crates/bcf"><img alt="crates.io" src="https://img.shields.io/crates/v/bcf?style=for-the-badge"></a>
 </p>
 
 <p align="center">
@@ -206,10 +205,7 @@ Linux `.tar.gz` are published alongside the one-click files.
 ### Option 2: Cargo (Rust Users)
 
 ```sh
-# Install from crates.io (source only — no pre-built GUI binary)
-cargo install bcf
-
-# Or build from this repo
+# Build from this repo (a crates.io package is planned, not yet published)
 git clone https://github.com/mohaaw/bcf.git
 cd bcf
 cargo build --release
