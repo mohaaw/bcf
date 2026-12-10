@@ -3,6 +3,49 @@
 What changed in each version. Newest first. The version in `Cargo.toml` and the
 release tag (`v1.3.0`) must match.
 
+## Unreleased — easier, more capable, more reachable
+
+**Easier first run**
+- Overview gains an *In short* verdict box: what the file is, whether it
+  looks like a protected/signed machine, whether the layout fits, and
+  one-click next steps (Regions / Volumes / Compare / Learn).
+- Three new beginner guides ("Your first hour with BCF",
+  "How to read the Overview warnings", "Choosing the right programmer
+  and adapter") and two glossary terms (Donor image, Stock firmware).
+
+**Settings that finish the job**
+- Language picker (English / العربية) now drives the tab bar, top bar,
+  navigation groups, Home and Settings chrome, with the vendored OFL
+  Noto Naskh Arabic font registered so Arabic text renders shaped.
+- Accent colour presets + custom `#RRGGBB` (validated), control density
+  (Comfortable/Compact), and a collapsible icon-only sidebar — all
+  persisted with the existing appearance settings.
+
+**Your own reference data**
+- Optional `devices.json` / `chips.json` in the BCF settings folder merge
+  over the built-in library (your entries win on a name/JEDEC clash);
+  Markdown guides in `knowledge/` appear in Learn. Settings →
+  *Your own reference data* shows loaded counts and file errors.
+- Library grows to 83 machine families, 59 flash chips (new: Winbond
+  W25Q128FW 1.8 V, ISSI IS25LP256; new families: HP Victus, Gigabyte
+  AORUS laptops).
+
+**Power tools (from the in-progress upgrade, now finished and wired)**
+- CLI mode in the same binary (`analyze`, `compare`, `extract`,
+  `stock`, `check-updates`, stable `--json` schemas, exit codes 0/2/3).
+- Undo/redo for edits, workspace sessions (paths + hashes only), batch
+  folder tools with CSV export, three-way compare, Markdown **and**
+  self-contained HTML reports, diagnostics bundle export.
+- LZX cabinet decoding alongside MSZIP; descriptor-plugin system
+  (JSON signature markers, never-executed) with `docs/PLUGINS.md`;
+  signed-checksum (minisign/Ed25519) verification support in the update
+  manager (`docs/SIGNING.md`); crash-safety integration tests and
+  `fuzz/` targets for the parsers.
+- Distribution templates for winget, Homebrew, Flatpak, Snap, AUR,
+  .deb and .rpm under `packaging/`, with the owner steps in
+  `PACKAGING.md`. Nothing is submitted automatically; store accounts
+  and signing certificates remain owner-held.
+
 ## 1.3.0 — 2026 HP/Dell/Lenovo + CSME upgrade
 
 Implements the findings in `docs/research/upgrade-2026-hp-dell-lenovo-me.md`

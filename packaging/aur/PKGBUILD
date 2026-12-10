@@ -1,0 +1,19 @@
+# AUR PKGBUILD template for BCF. Replace REPLACE_ME_VERSION and the
+# sha256sums from the release's SHA256SUMS.txt, then `makepkg -si`
+# locally and push to aur.archlinux.org/bcf-bin (see PACKAGING.md).
+pkgname=bcf-bin
+pkgver=REPLACE_ME_VERSION
+pkgrel=1
+pkgdesc="BCF — BIOS Creator and Fixer: free, open-source BIOS/UEFI firmware toolkit"
+arch=('x86_64')
+url="https://github.com/mohaaw/bcf"
+license=('MIT')
+depends=('glibc' 'libx11' 'libxcb' 'wayland' 'mesa')
+provides=('bcf')
+conflicts=('bcf')
+source=("$url/releases/download/v$pkgver/bcf-$pkgver-linux-x64")
+sha256sums=('REPLACE_ME_SHA256_OF_LINUX_BINARY')
+
+package() {
+  install -Dm755 "${srcdir}/bcf-$pkgver-linux-x64" "${pkgdir}/usr/bin/bcf"
+}

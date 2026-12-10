@@ -1,0 +1,26 @@
+# Snap template for BCF. Build with: snapcraft pack (see PACKAGING.md).
+# Replace REPLACE_ME_VERSION before submitting to the Snap Store.
+name: bcf
+base: core22
+version: REPLACE_ME_VERSION
+summary: BCF — BIOS Creator and Fixer (firmware toolkit)
+description: |
+  Free, open-source BIOS/UEFI firmware inspector, extractor, comparer and
+  repair toolkit. Reads files only; never touches hardware.
+grade: stable
+confinement: strict
+
+apps:
+  bcf:
+    command: usr/bin/bcf
+    extensions: [gnome]
+    plugs: [home, wayland, x11, opengl, network]
+
+parts:
+  bcf:
+    plugin: dump
+    source: .
+    stage:
+      - bcf-linux-x64
+    organize:
+      bcf-linux-x64: usr/bin/bcf

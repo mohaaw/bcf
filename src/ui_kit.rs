@@ -56,7 +56,7 @@ pub enum ToastKind {
 impl ToastKind {
     pub fn color(self) -> Color32 {
         match self {
-            ToastKind::Info => ACCENT,
+            ToastKind::Info => accent(),
             ToastKind::Good => GOOD,
             ToastKind::Warn => WARN,
             ToastKind::Bad => BAD,
@@ -194,7 +194,7 @@ pub fn nav_item(
         let text_color = if !enabled {
             MUTED.gamma_multiply(0.75)
         } else if selected {
-            ACCENT
+            accent()
         } else {
             ui.visuals().text_color()
         };
@@ -204,13 +204,13 @@ pub fn nav_item(
             p.rect_filled(
                 rect.shrink2(Vec2::new(0.0, 1.0)),
                 8,
-                ACCENT.gamma_multiply(0.16 * strength),
+                accent().gamma_multiply(0.16 * strength),
             );
             let bar = Rect::from_min_size(
                 Pos2::new(rect.left() + 2.0, rect.center().y - 9.0 * strength),
                 Vec2::new(3.0, 18.0 * strength),
             );
-            p.rect_filled(bar, 2, ACCENT);
+            p.rect_filled(bar, 2, accent());
         }
         let icon_color = if enabled {
             text_color
@@ -237,13 +237,13 @@ pub fn nav_item(
                 Pos2::new(rect.right() - 10.0 - pill_w / 2.0, rect.center().y),
                 Vec2::new(pill_w, 16.0),
             );
-            p.rect_filled(pill, 8, ACCENT.gamma_multiply(0.18));
+            p.rect_filled(pill, 8, accent().gamma_multiply(0.18));
             p.text(
                 pill.center(),
                 Align2::CENTER_CENTER,
                 badge,
                 FontId::proportional(10.0),
-                ACCENT,
+                accent(),
             );
         }
     }
@@ -286,12 +286,12 @@ pub fn action_card(
         } else {
             v.faint_bg_color
         };
-        let fill = mix(base, ACCENT_DIM, 0.28 * t);
-        let border = mix(v.widgets.noninteractive.bg_stroke.color, ACCENT, t * 0.85);
+        let fill = mix(base, accent_dim(), 0.28 * t);
+        let border = mix(v.widgets.noninteractive.bg_stroke.color, accent(), t * 0.85);
         let title_color = if !enabled {
             MUTED
         } else if t > 0.4 {
-            ACCENT
+            accent()
         } else {
             v.text_color()
         };
@@ -319,13 +319,13 @@ pub fn action_card(
             Pos2::new(rect.left() + 14.0, rect.top() + 16.0),
             Vec2::splat(40.0),
         );
-        p.rect_filled(tile, 10, ACCENT.gamma_multiply(0.15 + 0.15 * t));
+        p.rect_filled(tile, 10, accent().gamma_multiply(0.15 + 0.15 * t));
         draw_icon(
             p,
             icon,
             tile.center(),
             20.0,
-            if enabled { ACCENT } else { MUTED },
+            if enabled { accent() } else { MUTED },
         );
 
         let text_x = rect.left() + 66.0;
@@ -376,7 +376,7 @@ pub fn action_card(
             Align2::RIGHT_CENTER,
             "→",
             FontId::proportional(18.0),
-            if enabled { ACCENT } else { MUTED },
+            if enabled { accent() } else { MUTED },
         );
     }
     if enabled {
@@ -403,9 +403,13 @@ pub fn filter_pill(ui: &mut Ui, text: &str, selected: bool, animations: bool) ->
     if ui.is_rect_visible(rect) {
         let p = ui.painter();
         let fill = if selected {
-            ACCENT.gamma_multiply(0.22)
+            accent().gamma_multiply(0.22)
         } else {
-            mix(ui.visuals().widgets.inactive.bg_fill, ACCENT_DIM, 0.25 * t)
+            mix(
+                ui.visuals().widgets.inactive.bg_fill,
+                accent_dim(),
+                0.25 * t,
+            )
         };
         p.rect_filled(rect, 12, fill);
         p.rect_stroke(
@@ -414,7 +418,7 @@ pub fn filter_pill(ui: &mut Ui, text: &str, selected: bool, animations: bool) ->
             Stroke::new(
                 1.0,
                 if selected {
-                    ACCENT
+                    accent()
                 } else {
                     ui.visuals().widgets.noninteractive.bg_stroke.color
                 },
@@ -427,7 +431,7 @@ pub fn filter_pill(ui: &mut Ui, text: &str, selected: bool, animations: bool) ->
             text,
             FontId::proportional(11.5),
             if selected {
-                ACCENT
+                accent()
             } else {
                 ui.visuals().text_color()
             },
@@ -663,7 +667,7 @@ pub fn diff_strip(
                     ui.label(format!("Offset 0x{:08X}", span.start));
                     ui.label(format!("{} bytes", span.len));
                     if !span.label.is_empty() {
-                        ui.label(RichText::new(&span.label).size(11.0).color(ACCENT));
+                        ui.label(RichText::new(&span.label).size(11.0).color(accent()));
                     }
                     ui.label(
                         RichText::new("Click to compare the bytes here")
@@ -726,7 +730,7 @@ fn hex_row(
                 .size(11.0)
                 .color(MUTED),
         );
-        ui.label(RichText::new(tag).monospace().size(11.0).color(ACCENT));
+        ui.label(RichText::new(tag).monospace().size(11.0).color(accent()));
         for i in 0..take {
             let idx = offset + i;
             let changed = row.get(idx) != other.get(idx);
@@ -753,7 +757,7 @@ pub fn drop_zone(ui: &mut Ui, now: f64, animations: bool) -> Response {
     if ui.is_rect_visible(rect) {
         let v = ui.visuals();
         let p = ui.painter();
-        p.rect_filled(rect, 14, mix(v.extreme_bg_color, ACCENT_DIM, 0.25 * t));
+        p.rect_filled(rect, 14, mix(v.extreme_bg_color, accent_dim(), 0.25 * t));
         let inner = rect.shrink(6.0);
         let path = [
             inner.left_top(),
@@ -765,15 +769,15 @@ pub fn drop_zone(ui: &mut Ui, now: f64, animations: bool) -> Response {
         let dash = (now * 18.0) as f32 % 14.0;
         p.extend(egui::Shape::dashed_line_with_offset(
             &path,
-            Stroke::new(1.4 + 0.6 * t, ACCENT.gamma_multiply(0.5 + 0.5 * t)),
+            Stroke::new(1.4 + 0.6 * t, accent().gamma_multiply(0.5 + 0.5 * t)),
             &[7.0],
             &[6.0],
             dash,
         ));
         let center = rect.center();
         let circle = Pos2::new(center.x, center.y - 20.0);
-        p.circle_filled(circle, 17.0, ACCENT.gamma_multiply(0.15 + 0.12 * t));
-        draw_icon(p, Icon::File, circle, 19.0, ACCENT);
+        p.circle_filled(circle, 17.0, accent().gamma_multiply(0.15 + 0.12 * t));
+        draw_icon(p, Icon::File, circle, 19.0, accent());
         p.text(
             Pos2::new(center.x, center.y + 10.0),
             Align2::CENTER_CENTER,
@@ -814,7 +818,7 @@ pub fn drop_overlay(ctx: &egui::Context, now: f64, names: &[String]) {
     let dash = (now * 32.0) as f32 % 20.0;
     painter.extend(egui::Shape::dashed_line_with_offset(
         &path,
-        Stroke::new(2.5, ACCENT),
+        Stroke::new(2.5, accent()),
         &[12.0],
         &[8.0],
         dash,
@@ -845,12 +849,74 @@ pub fn drop_overlay(ctx: &egui::Context, now: f64, names: &[String]) {
 // Appearance settings
 // ---------------------------------------------------------------------------
 
+/// Language ids stored in the appearance settings (see src/i18n.rs).
+pub const LANG_EN: u8 = 0;
+pub const LANG_AR: u8 = 1;
+/// Theme modes: 0 = manual light/dark (`dark`), 1 = follow system
+/// (best-effort: egui 0.33 exposes no OS theme hook, so the stored
+/// manual choice is kept and the Settings screen says so).
+pub const THEME_MANUAL: u8 = 0;
+pub const THEME_SYSTEM: u8 = 1;
+/// Control density: 0 = comfortable, 1 = compact.
+pub const DENSITY_COMFORTABLE: u8 = 0;
+pub const DENSITY_COMPACT: u8 = 1;
+
+/// The currently active accent colour override (Appearance.accent_rgb),
+/// set by install_theme. Widgets that used the ACCENT const now call
+/// `accent()` so the custom colour applies everywhere at once.
+static ACCENT_OVERRIDE: std::sync::Mutex<Option<Color32>> = std::sync::Mutex::new(None);
+
+pub fn set_accent_override(color: Option<Color32>) {
+    if let Ok(mut guard) = ACCENT_OVERRIDE.lock() {
+        *guard = color;
+    }
+}
+
+pub fn accent() -> Color32 {
+    ACCENT_OVERRIDE
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or(ACCENT)
+}
+
+pub fn accent_dim() -> Color32 {
+    let c = accent();
+    Color32::from_rgb(
+        (c.r() as u32 * 55 / 100) as u8,
+        (c.g() as u32 * 55 / 100) as u8,
+        (c.b() as u32 * 55 / 100) as u8,
+    )
+}
+
+/// Validate a `#RRGGBB` accent string; returns packed 0xRRGGBB.
+pub fn parse_accent_hex(text: &str) -> Option<u32> {
+    let hex = text.trim().strip_prefix('#')?;
+    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+pub fn format_accent_hex(rgb: u32) -> String {
+    format!("#{rgb:06X}")
+}
+
 /// The parts of the look that the person can change on the settings screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Appearance {
     pub dark: bool,
     pub motion: bool,
     pub scale: f32,
+    /// LANG_EN or LANG_AR.
+    pub lang: u8,
+    /// Custom accent as packed 0xRRGGBB; 0 means "use the default".
+    pub accent_rgb: u32,
+    /// THEME_MANUAL or THEME_SYSTEM.
+    pub theme_mode: u8,
+    /// DENSITY_COMFORTABLE or DENSITY_COMPACT.
+    pub density: u8,
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for Appearance {
@@ -859,17 +925,62 @@ impl Default for Appearance {
             dark: true,
             motion: true,
             scale: 1.0,
+            lang: LANG_EN,
+            accent_rgb: 0,
+            theme_mode: THEME_MANUAL,
+            density: DENSITY_COMFORTABLE,
+            sidebar_collapsed: false,
         }
     }
 }
 
+impl Appearance {
+    pub fn accent_color(&self) -> Option<Color32> {
+        if self.accent_rgb == 0 {
+            None
+        } else {
+            Some(Color32::from_rgb(
+                ((self.accent_rgb >> 16) & 0xFF) as u8,
+                ((self.accent_rgb >> 8) & 0xFF) as u8,
+                (self.accent_rgb & 0xFF) as u8,
+            ))
+        }
+    }
+
+    /// The effective dark/light choice (system mode is best-effort and
+    /// currently falls back to the stored manual choice).
+    pub fn effective_dark(&self) -> bool {
+        self.dark
+    }
+}
+
 pub fn format_appearance(a: &Appearance) -> String {
-    format!(
-        "theme={}\nmotion={}\nscale={:.2}\n",
+    let mut out = format!(
+        "theme={}\nmotion={}\nscale={:.2}\nlang={}\ntheme_mode={}\ndensity={}\nsidebar={}\n",
         if a.dark { "dark" } else { "light" },
         if a.motion { "on" } else { "off" },
-        a.scale
-    )
+        a.scale,
+        if a.lang == LANG_AR { "ar" } else { "en" },
+        if a.theme_mode == THEME_SYSTEM {
+            "system"
+        } else {
+            "manual"
+        },
+        if a.density == DENSITY_COMPACT {
+            "compact"
+        } else {
+            "comfortable"
+        },
+        if a.sidebar_collapsed {
+            "collapsed"
+        } else {
+            "open"
+        },
+    );
+    if a.accent_rgb != 0 {
+        out.push_str(&format!("accent={}\n", format_accent_hex(a.accent_rgb)));
+    }
+    out
 }
 
 pub fn parse_appearance(text: &str) -> Appearance {
@@ -886,30 +997,59 @@ pub fn parse_appearance(text: &str) -> Appearance {
                     a.scale = scale.clamp(0.85, 1.35);
                 }
             }
+            "lang" => {
+                a.lang = if value.trim() == "ar" {
+                    LANG_AR
+                } else {
+                    LANG_EN
+                }
+            }
+            "theme_mode" => {
+                a.theme_mode = if value.trim() == "system" {
+                    THEME_SYSTEM
+                } else {
+                    THEME_MANUAL
+                }
+            }
+            "density" => {
+                a.density = if value.trim() == "compact" {
+                    DENSITY_COMPACT
+                } else {
+                    DENSITY_COMFORTABLE
+                }
+            }
+            "sidebar" => a.sidebar_collapsed = value.trim() == "collapsed",
+            "accent" => {
+                if let Some(rgb) = parse_accent_hex(value) {
+                    a.accent_rgb = rgb;
+                }
+            }
             _ => {}
         }
     }
     a
 }
 
-pub fn config_path() -> Option<PathBuf> {
+/// The BCF config directory (same pattern as the appearance file).
+pub fn config_dir() -> Option<PathBuf> {
     if cfg!(windows) {
         std::env::var_os("APPDATA")
             .map(PathBuf::from)
-            .map(|p| p.join("BCF").join("appearance.txt"))
+            .map(|p| p.join("BCF"))
     } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(PathBuf::from).map(|p| {
-            p.join("Library")
-                .join("Application Support")
-                .join("BCF")
-                .join("appearance.txt")
-        })
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join("Library").join("Application Support").join("BCF"))
     } else {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|p| p.join("bcf").join("appearance.txt"))
+            .map(|p| p.join("bcf"))
     }
+}
+
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("appearance.txt"))
 }
 
 pub fn load_appearance() -> Appearance {
@@ -926,6 +1066,355 @@ pub fn save_appearance(a: &Appearance) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(path, format_appearance(a));
+}
+
+// ---------------------------------------------------------------------------
+// Persisted light workspace state (Sprint O5 + P5 binds): last tab,
+// recent files, window size and remappable key binds. Same config-dir
+// pattern as Appearance; old files simply lack the new lines.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceState {
+    pub last_tab: String,
+    pub recent_files: Vec<PathBuf>,
+    pub window_w: f32,
+    pub window_h: f32,
+    /// (command name, combo text) e.g. ("palette", "ctrl+k").
+    pub binds: Vec<(String, String)>,
+}
+
+pub fn format_workspace(w: &WorkspaceState) -> String {
+    let mut out = String::new();
+    if !w.last_tab.is_empty() {
+        out.push_str(&format!("last_tab={}\n", w.last_tab));
+    }
+    if w.window_w > 0.0 && w.window_h > 0.0 {
+        out.push_str(&format!("window={:.0}x{:.0}\n", w.window_w, w.window_h));
+    }
+    for path in w.recent_files.iter().take(12) {
+        out.push_str(&format!("recent={}\n", path.display()));
+    }
+    for (name, combo) in &w.binds {
+        out.push_str(&format!("bind.{name}={combo}\n"));
+    }
+    out
+}
+
+pub fn parse_workspace(text: &str) -> WorkspaceState {
+    let mut w = WorkspaceState::default();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match key {
+            "last_tab" => w.last_tab = value.to_string(),
+            "window" => {
+                if let Some((ww, hh)) = value.split_once('x') {
+                    if let (Ok(pw), Ok(ph)) = (ww.trim().parse::<f32>(), hh.trim().parse::<f32>()) {
+                        if (400.0..=8000.0).contains(&pw) && (300.0..=8000.0).contains(&ph) {
+                            w.window_w = pw;
+                            w.window_h = ph;
+                        }
+                    }
+                }
+            }
+            "recent" => {
+                let path = PathBuf::from(value);
+                if !w.recent_files.contains(&path) {
+                    w.recent_files.push(path);
+                }
+            }
+            _ => {
+                if let Some(name) = key.strip_prefix("bind.") {
+                    if !name.is_empty() && !value.is_empty() {
+                        w.binds.push((name.to_string(), value.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    w.recent_files.truncate(12);
+    w
+}
+
+pub fn workspace_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("workspace.txt"))
+}
+
+pub fn load_workspace() -> WorkspaceState {
+    workspace_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| parse_workspace(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_workspace(w: &WorkspaceState) {
+    let Some(path) = workspace_path() else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, format_workspace(w));
+}
+
+// ---------------------------------------------------------------------------
+// Remappable key binds (Sprint P5). Combo text is canonical lowercase
+// like "ctrl+shift+z". Pure parsing/formatting/conflict logic.
+// ---------------------------------------------------------------------------
+
+pub fn key_from_name(name: &str) -> Option<egui::Key> {
+    let n = name.trim().to_ascii_lowercase();
+    Some(match n.as_str() {
+        "a" => egui::Key::A,
+        "b" => egui::Key::B,
+        "c" => egui::Key::C,
+        "d" => egui::Key::D,
+        "e" => egui::Key::E,
+        "f" => egui::Key::F,
+        "g" => egui::Key::G,
+        "h" => egui::Key::H,
+        "i" => egui::Key::I,
+        "j" => egui::Key::J,
+        "k" => egui::Key::K,
+        "l" => egui::Key::L,
+        "m" => egui::Key::M,
+        "n" => egui::Key::N,
+        "o" => egui::Key::O,
+        "p" => egui::Key::P,
+        "q" => egui::Key::Q,
+        "r" => egui::Key::R,
+        "s" => egui::Key::S,
+        "t" => egui::Key::T,
+        "u" => egui::Key::U,
+        "v" => egui::Key::V,
+        "w" => egui::Key::W,
+        "x" => egui::Key::X,
+        "y" => egui::Key::Y,
+        "z" => egui::Key::Z,
+        "0" => egui::Key::Num0,
+        "1" => egui::Key::Num1,
+        "2" => egui::Key::Num2,
+        "3" => egui::Key::Num3,
+        "4" => egui::Key::Num4,
+        "5" => egui::Key::Num5,
+        "6" => egui::Key::Num6,
+        "7" => egui::Key::Num7,
+        "8" => egui::Key::Num8,
+        "9" => egui::Key::Num9,
+        "comma" | "," => egui::Key::Comma,
+        "period" | "." => egui::Key::Period,
+        "slash" | "/" => egui::Key::Slash,
+        "backslash" | "\\" => egui::Key::Backslash,
+        "semicolon" | ";" => egui::Key::Semicolon,
+        "quote" | "'" => egui::Key::Quote,
+        "bracketleft" | "[" => egui::Key::OpenBracket,
+        "bracketright" | "]" => egui::Key::CloseBracket,
+        "minus" | "-" => egui::Key::Minus,
+        "equals" | "=" => egui::Key::Equals,
+        "space" => egui::Key::Space,
+        "escape" | "esc" => egui::Key::Escape,
+        "enter" | "return" => egui::Key::Enter,
+        "tab" => egui::Key::Tab,
+        "backspace" => egui::Key::Backspace,
+        "delete" | "del" => egui::Key::Delete,
+        "insert" => egui::Key::Insert,
+        "home" => egui::Key::Home,
+        "end" => egui::Key::End,
+        "pageup" => egui::Key::PageUp,
+        "pagedown" => egui::Key::PageDown,
+        "arrowup" | "up" => egui::Key::ArrowUp,
+        "arrowdown" | "down" => egui::Key::ArrowDown,
+        "arrowleft" | "left" => egui::Key::ArrowLeft,
+        "arrowright" | "right" => egui::Key::ArrowRight,
+        "f1" => egui::Key::F1,
+        "f2" => egui::Key::F2,
+        "f3" => egui::Key::F3,
+        "f4" => egui::Key::F4,
+        "f5" => egui::Key::F5,
+        "f6" => egui::Key::F6,
+        "f7" => egui::Key::F7,
+        "f8" => egui::Key::F8,
+        "f9" => egui::Key::F9,
+        "f10" => egui::Key::F10,
+        "f11" => egui::Key::F11,
+        "f12" => egui::Key::F12,
+        _ => return None,
+    })
+}
+
+pub fn key_name(key: egui::Key) -> &'static str {
+    use egui::Key::*;
+    match key {
+        A => "a",
+        B => "b",
+        C => "c",
+        D => "d",
+        E => "e",
+        F => "f",
+        G => "g",
+        H => "h",
+        I => "i",
+        J => "j",
+        K => "k",
+        L => "l",
+        M => "m",
+        N => "n",
+        O => "o",
+        P => "p",
+        Q => "q",
+        R => "r",
+        S => "s",
+        T => "t",
+        U => "u",
+        V => "v",
+        W => "w",
+        X => "x",
+        Y => "y",
+        Z => "z",
+        Num0 => "0",
+        Num1 => "1",
+        Num2 => "2",
+        Num3 => "3",
+        Num4 => "4",
+        Num5 => "5",
+        Num6 => "6",
+        Num7 => "7",
+        Num8 => "8",
+        Num9 => "9",
+        Comma => "comma",
+        Period => "period",
+        Slash => "slash",
+        Backslash => "backslash",
+        Semicolon => "semicolon",
+        Quote => "quote",
+        OpenBracket => "bracketleft",
+        CloseBracket => "bracketright",
+        Minus => "minus",
+        Equals => "equals",
+        Space => "space",
+        Escape => "escape",
+        Enter => "enter",
+        Tab => "tab",
+        Backspace => "backspace",
+        Delete => "delete",
+        Insert => "insert",
+        Home => "home",
+        End => "end",
+        PageUp => "pageup",
+        PageDown => "pagedown",
+        ArrowUp => "arrowup",
+        ArrowDown => "arrowdown",
+        ArrowLeft => "arrowleft",
+        ArrowRight => "arrowright",
+        F1 => "f1",
+        F2 => "f2",
+        F3 => "f3",
+        F4 => "f4",
+        F5 => "f5",
+        F6 => "f6",
+        F7 => "f7",
+        F8 => "f8",
+        F9 => "f9",
+        F10 => "f10",
+        F11 => "f11",
+        F12 => "f12",
+        _ => "?",
+    }
+}
+
+pub fn parse_bind(text: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let mut mods = egui::Modifiers::default();
+    let mut key: Option<egui::Key> = None;
+    for token in text.trim().to_ascii_lowercase().split('+') {
+        let token = token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token {
+            "ctrl" | "cmd" | "command" | "control" => mods.command = true,
+            "alt" | "option" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "meta" | "super" | "win" => mods.mac_cmd = true,
+            _ => {
+                if key.is_some() {
+                    return None;
+                }
+                key = key_from_name(token);
+                key?;
+            }
+        }
+    }
+    key.map(|k| (mods, k))
+}
+
+pub fn format_bind(mods: egui::Modifiers, key: egui::Key) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if mods.command || mods.mac_cmd {
+        parts.push("ctrl");
+    }
+    if mods.alt {
+        parts.push("alt");
+    }
+    if mods.shift {
+        parts.push("shift");
+    }
+    parts.push(key_name(key));
+    parts.join("+")
+}
+
+pub fn default_bind(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "palette" => "ctrl+k",
+        "open" => "ctrl+o",
+        "settings" => "ctrl+comma",
+        "undo" => "ctrl+z",
+        "redo" => "ctrl+shift+z",
+        "tab1" => "ctrl+1",
+        "tab2" => "ctrl+2",
+        "tab3" => "ctrl+3",
+        "tab4" => "ctrl+4",
+        "tab5" => "ctrl+5",
+        "tab6" => "ctrl+6",
+        "tab7" => "ctrl+7",
+        "tab8" => "ctrl+8",
+        "tab9" => "ctrl+9",
+        _ => return None,
+    })
+}
+
+pub fn effective_bind(
+    overrides: &[(String, String)],
+    name: &str,
+) -> Option<(egui::Modifiers, egui::Key)> {
+    if let Some((_, text)) = overrides.iter().rev().find(|(n, _)| n == name) {
+        if let Some(bind) = parse_bind(text) {
+            return Some(bind);
+        }
+    }
+    default_bind(name).and_then(parse_bind)
+}
+
+pub fn find_bind_conflicts(binds: &[(String, String)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for (name, text) in binds {
+        match parse_bind(text) {
+            Some((mods, key)) => {
+                let canonical = format_bind(mods, key);
+                if let Some((_, other)) = seen.iter().find(|(c, _)| *c == canonical) {
+                    problems.push(format!(
+                        "'{name}' and '{other}' both use {canonical} — one shadows the other."
+                    ));
+                } else {
+                    seen.push((canonical, name.clone()));
+                }
+            }
+            None => problems.push(format!("'{name}' has an unreadable shortcut '{text}'.")),
+        }
+    }
+    problems
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,7 +1808,7 @@ pub fn hex_editor(
                         let color = if is_staged {
                             WARN
                         } else if is_sel {
-                            ACCENT
+                            accent()
                         } else {
                             ui.visuals().text_color()
                         };
@@ -1439,10 +1928,85 @@ mod tests {
             dark: false,
             motion: false,
             scale: 1.15,
+            ..Default::default()
         };
         assert_eq!(parse_appearance(&format_appearance(&a)), a);
         assert_eq!(parse_appearance("theme=light\nscale=9.0\n").scale, 1.35);
-        assert_eq!(parse_appearance("").dark, true);
+        assert!(parse_appearance("").dark);
+    }
+
+    #[test]
+    fn appearance_new_fields_round_trip_and_old_files_still_parse() {
+        let a = Appearance {
+            lang: LANG_AR,
+            accent_rgb: 0xFF8800,
+            theme_mode: THEME_SYSTEM,
+            density: DENSITY_COMPACT,
+            sidebar_collapsed: true,
+            ..Default::default()
+        };
+        assert_eq!(parse_appearance(&format_appearance(&a)), a);
+        // A pre-upgrade file (only the original three lines).
+        let old = parse_appearance("theme=dark\nmotion=on\nscale=1.00\n");
+        assert_eq!(old, Appearance::default());
+        // Accent hex validation is strict.
+        assert_eq!(parse_accent_hex("#FF8800"), Some(0xFF8800));
+        assert_eq!(parse_accent_hex("FF8800"), None);
+        assert_eq!(parse_accent_hex("#FF80"), None);
+        assert_eq!(parse_accent_hex("#GGGGGG"), None);
+        assert_eq!(a.accent_color(), Some(Color32::from_rgb(0xFF, 0x88, 0x00)));
+    }
+
+    #[test]
+    fn workspace_round_trips_and_ignores_junk() {
+        let w = WorkspaceState {
+            last_tab: "Compare".to_string(),
+            recent_files: vec![PathBuf::from("/tmp/a=b.bin"), PathBuf::from("/tmp/b.bin")],
+            window_w: 1400.0,
+            window_h: 900.0,
+            binds: vec![("palette".into(), "ctrl+k".into())],
+        };
+        let back = parse_workspace(&format_workspace(&w));
+        assert_eq!(back.last_tab, "Compare");
+        assert_eq!(back.recent_files.len(), 2);
+        assert_eq!(back.recent_files[0], PathBuf::from("/tmp/a=b.bin"));
+        assert_eq!((back.window_w, back.window_h), (1400.0, 900.0));
+        assert_eq!(
+            back.binds,
+            vec![("palette".to_string(), "ctrl+k".to_string())]
+        );
+        assert_eq!(parse_workspace(""), WorkspaceState::default());
+        assert_eq!(parse_workspace("window=10x10\n"), WorkspaceState::default());
+    }
+
+    #[test]
+    fn bind_parse_format_round_trip_and_conflicts() {
+        let (mods, key) = parse_bind("ctrl+shift+z").expect("parse");
+        assert!(mods.command && mods.shift);
+        assert_eq!(key, egui::Key::Z);
+        assert_eq!(format_bind(mods, key), "ctrl+shift+z");
+        let (m2, k2) = parse_bind("CMD+K").expect("case-insensitive");
+        assert!(m2.command);
+        assert_eq!(k2, egui::Key::K);
+        assert!(parse_bind("ctrl+").is_none());
+        assert!(parse_bind("ctrl+notakey").is_none());
+        assert!(parse_bind("ctrl+a+b").is_none());
+        assert!(parse_bind("").is_none());
+        // Effective bind: override wins, invalid override falls back.
+        let overrides = vec![("palette".to_string(), "alt+p".to_string())];
+        let (_, key) = effective_bind(&overrides, "palette").expect("effective");
+        assert_eq!(key, egui::Key::P);
+        let bad = vec![("palette".to_string(), "bogus".to_string())];
+        let (_, key) = effective_bind(&bad, "palette").expect("fallback");
+        assert_eq!(key, egui::Key::K);
+        // Conflicts: duplicate canonical combo plus invalid text.
+        let conflicts = find_bind_conflicts(&[
+            ("palette".into(), "ctrl+k".into()),
+            ("open".into(), "CMD+K".into()),
+            ("undo".into(), "nonsense".into()),
+        ]);
+        assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+        assert!(find_bind_conflicts(&[("palette".into(), "ctrl+k".into())]).is_empty());
     }
 
     #[test]

@@ -1,0 +1,39 @@
+# Fuzz targets for BCF parsers. This package is deliberately excluded
+# from the default workspace (the empty [workspace] table below), so
+# `cargo test` / `cargo build` at the repository root never build it.
+# Run with cargo-fuzz; see docs/TESTING.md.
+[package]
+name = "bcf-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bcf = { path = ".." }
+
+[[bin]]
+name = "fuzz_analyze"
+path = "fuzz_targets/fuzz_analyze.rs"
+
+[[bin]]
+name = "fuzz_pbzx"
+path = "fuzz_targets/fuzz_pbzx.rs"
+
+[[bin]]
+name = "fuzz_pfat"
+path = "fuzz_targets/fuzz_pfat.rs"
+
+[[bin]]
+name = "fuzz_cabinet"
+path = "fuzz_targets/fuzz_cabinet.rs"
+
+[[bin]]
+name = "fuzz_lzx"
+path = "fuzz_targets/fuzz_lzx.rs"
+
+[[bin]]
+name = "fuzz_stores"
+path = "fuzz_targets/fuzz_stores.rs"

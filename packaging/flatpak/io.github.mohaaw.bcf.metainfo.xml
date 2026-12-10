@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metainfo for BCF. Also copied into the AppImage. -->
+<component type="desktop-application">
+  <id>io.github.mohaaw.bcf</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>BCF — BIOS Creator and Fixer</name>
+  <summary>Inspect, extract, compare and repair BIOS/UEFI firmware images</summary>
+  <description>
+    <p>BCF opens BIOS/UEFI firmware images and vendor update packages, maps
+    their regions, lists UEFI volumes and files, compares dumps byte by
+    byte, builds stock firmware from update packages without running them,
+    and repairs common problems (ME/TXE cleanup, NVRAM clearing, MAC and
+    identity edits) — always writing a new file. It never talks to the
+    physical chip. Free, MIT-licensed, no accounts and no licence keys.</p>
+  </description>
+  <provides>
+    <binary>bcf</binary>
+  </provides>
+  <launchable type="desktop-id">io.github.mohaaw.bcf.desktop</launchable>
+  <url type="homepage">https://github.com/mohaaw/bcf</url>
+  <url type="bugtracker">https://github.com/mohaaw/bcf/issues</url>
+  <developer id="io.github.mohaaw">
+    <name>BCF Contributors</name>
+  </developer>
+  <releases>
+    <release version="REPLACE_ME_VERSION" date="REPLACE_ME_DATE">
+      <description>
+        <p>See CHANGELOG.md in the repository for this release.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

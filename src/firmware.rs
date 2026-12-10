@@ -1912,6 +1912,143 @@ pub fn compare(a: &[u8], b: &[u8]) -> DiffResult {
     res
 }
 
+/// Per-region byte-change counts for a three-way comparison.
+#[derive(Clone, Debug, Default)]
+pub struct ThreeWayRegion {
+    pub name: String,
+    pub ab: usize,
+    pub ac: usize,
+    pub bc: usize,
+}
+
+/// Result of comparing three images pairwise (Sprint O1).
+#[derive(Clone, Debug, Default)]
+pub struct ThreeWay {
+    pub ab_changed: usize,
+    pub ac_changed: usize,
+    pub bc_changed: usize,
+    pub regions: Vec<ThreeWayRegion>,
+    /// Plain-language summary lines (e.g. "ME region changed").
+    pub lines: Vec<String>,
+}
+
+fn region_slice(img: &FirmwareImage, start: usize, end: usize) -> &[u8] {
+    let end = end.min(img.data.len());
+    if start >= end {
+        &[]
+    } else {
+        &img.data[start..end]
+    }
+}
+
+fn count_diffs(a: &[u8], b: &[u8]) -> usize {
+    let max = a.len().max(b.len());
+    (0..max).filter(|&i| a.get(i) != b.get(i)).count()
+}
+
+/// Three-way compare: byte-change totals for A–B, A–C and B–C, per-region
+/// counts (regions taken from image A), and semantic summary lines.
+/// Sizes may differ freely; missing tails count as differences.
+pub fn three_way(a: &FirmwareImage, b: &FirmwareImage, c: &FirmwareImage) -> ThreeWay {
+    let mut out = ThreeWay {
+        ab_changed: compare(&a.data, &b.data).changed,
+        ac_changed: compare(&a.data, &c.data).changed,
+        bc_changed: compare(&b.data, &c.data).changed,
+        regions: Vec::new(),
+        lines: Vec::new(),
+    };
+    for region in &a.regions {
+        let (sa, sb, sc) = (
+            region_slice(a, region.start, region.end),
+            region_slice(b, region.start, region.end),
+            region_slice(c, region.start, region.end),
+        );
+        out.regions.push(ThreeWayRegion {
+            name: region.name.clone(),
+            ab: count_diffs(sa, sb),
+            ac: count_diffs(sa, sc),
+            bc: count_diffs(sb, sc),
+        });
+    }
+    // Semantic lines, in a stable order.
+    let is_me = |name: &str| {
+        let n = name.to_ascii_uppercase();
+        n.contains("ME") || n.contains("CSME") || n.contains("TXE")
+    };
+    for r in &out.regions {
+        if is_me(&r.name) {
+            if r.ab > 0 && r.ac > 0 && r.bc == 0 {
+                out.lines.push(format!(
+                    "{} region changed in both B and C the same way",
+                    r.name
+                ));
+            } else {
+                if r.ab > 0 {
+                    out.lines
+                        .push(format!("{} region changed between A and B", r.name));
+                }
+                if r.ac > 0 {
+                    out.lines
+                        .push(format!("{} region changed between A and C", r.name));
+                }
+                if r.bc > 0 && r.ab == 0 && r.ac == 0 {
+                    out.lines
+                        .push(format!("{} region differs between B and C only", r.name));
+                }
+            }
+        }
+    }
+    // NVRAM variables: compare the structured variable-name sets.
+    let var_names = |img: &FirmwareImage| -> std::collections::BTreeSet<String> {
+        crate::vss::parse_image(img)
+            .iter()
+            .flat_map(|s| s.entries.iter().map(|e| e.name.clone()))
+            .collect()
+    };
+    let (va, vb, vc) = (var_names(a), var_names(b), var_names(c));
+    if va != vb {
+        out.lines
+            .push("NVRAM variables differ between A and B".to_string());
+    }
+    if va != vc {
+        out.lines
+            .push("NVRAM variables differ between A and C".to_string());
+    }
+    if vb != vc && va == vb {
+        out.lines
+            .push("NVRAM variables differ between B and C".to_string());
+    }
+    // "Identical except FV checksums": every differing byte sits inside
+    // a firmware-volume header (its checksum field neighbourhood).
+    let only_checksums = |x: &FirmwareImage, y: &FirmwareImage| -> bool {
+        if x.data.len() != y.data.len() || x.data == y.data {
+            return false;
+        }
+        let mut inside: Vec<bool> = vec![false; x.data.len()];
+        for v in &x.volumes {
+            let from = v.offset;
+            let to = (v.offset + v.header_size.min(0x100)).min(x.data.len());
+            for slot in inside.iter_mut().take(to).skip(from) {
+                *slot = true;
+            }
+        }
+        (0..x.data.len()).all(|i| x.data[i] == y.data[i] || inside[i])
+    };
+    if only_checksums(a, b) {
+        out.lines
+            .push("A and B are identical except firmware-volume header checksums".to_string());
+    }
+    if only_checksums(a, c) {
+        out.lines
+            .push("A and C are identical except firmware-volume header checksums".to_string());
+    }
+    if only_checksums(b, c) {
+        out.lines
+            .push("B and C are identical except firmware-volume header checksums".to_string());
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Region extraction / merge
 // ---------------------------------------------------------------------------
@@ -2009,12 +2146,12 @@ mod tests {
         // Component 1 density 8 MB (code 4).
         put_u32(&mut data, 0x80, 4);
         // Region 0: 0..0x1000, region 1: 0x1000..0x100000.
-        put_u32(&mut data, 0x40, 0 | (0 << 16));
+        put_u32(&mut data, 0x40, 0);
         put_u32(&mut data, 0x44, 1 | (0xFF << 16));
         data
     }
 
-    fn build_fv(at: usize, len: usize) -> Vec<u8> {
+    fn build_fv(_at: usize, len: usize) -> Vec<u8> {
         let mut data = vec![0u8; len];
         data[0x28..0x2C].copy_from_slice(b"_FVH");
         data[0x20..0x28].copy_from_slice(&(len as u64).to_le_bytes());
@@ -2274,5 +2411,108 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("CSME 16.1"));
+    }
+
+    fn three_way_fixture() -> (FirmwareImage, FirmwareImage, FirmwareImage) {
+        let base = vec![0xABu8; 4096];
+        let mk = |name: &str, edits: &[(usize, u8)]| {
+            let mut data = base.clone();
+            for &(at, v) in edits {
+                data[at] = v;
+            }
+            let mut img = analyze(Path::new(name), data);
+            img.regions = vec![
+                Region {
+                    index: 1,
+                    name: "BIOS".to_string(),
+                    start: 0,
+                    end: 2048,
+                },
+                Region {
+                    index: 2,
+                    name: "ME".to_string(),
+                    start: 2048,
+                    end: 4096,
+                },
+            ];
+            img
+        };
+        // B changes one ME byte; C changes the same ME byte plus one BIOS byte.
+        let a = mk("a.bin", &[]);
+        let b = mk("b.bin", &[(3000, 0x01)]);
+        let c = mk("c.bin", &[(3000, 0x01), (10, 0x02)]);
+        (a, b, c)
+    }
+
+    #[test]
+    fn three_way_counts_pairs_and_regions() {
+        let (a, b, c) = three_way_fixture();
+        let tw = three_way(&a, &b, &c);
+        assert_eq!(tw.ab_changed, 1);
+        assert_eq!(tw.ac_changed, 2);
+        assert_eq!(tw.bc_changed, 1);
+        let me = tw.regions.iter().find(|r| r.name == "ME").unwrap();
+        assert_eq!((me.ab, me.ac, me.bc), (1, 1, 0));
+        let bios = tw.regions.iter().find(|r| r.name == "BIOS").unwrap();
+        assert_eq!((bios.ab, bios.ac, bios.bc), (0, 1, 1));
+        assert!(tw
+            .lines
+            .iter()
+            .any(|l| l.contains("ME region changed in both B and C the same way")));
+    }
+
+    #[test]
+    fn three_way_identical_files_have_no_changes() {
+        let (a, _, _) = three_way_fixture();
+        let tw = three_way(&a, &a, &a);
+        assert_eq!(tw.ab_changed + tw.ac_changed + tw.bc_changed, 0);
+        assert!(tw
+            .regions
+            .iter()
+            .all(|r| r.ab == 0 && r.ac == 0 && r.bc == 0));
+    }
+
+    #[test]
+    fn analyze_32mb_synthetic_image_within_generous_bound() {
+        // Sprint O3 timing smoke test: 32 MiB of synthetic descriptor +
+        // volume-shaped filler must analyse well within a generous bound
+        // (60 s even in a debug build), asserting completion only — no
+        // flaky performance claim. Elapsed time is printed for the
+        // before/after record in the sprint report.
+        let mut data = vec![0xFFu8; 32 * 1024 * 1024];
+        data[0x10..0x14].copy_from_slice(&0x0FF0_A55Au32.to_le_bytes());
+        let started = std::time::Instant::now();
+        let img = analyze(Path::new("big.bin"), data);
+        let elapsed = started.elapsed();
+        assert_eq!(img.size(), 32 * 1024 * 1024);
+        assert!(
+            elapsed.as_secs() < 60,
+            "32 MiB analysis took {elapsed:?}, expected well under 60 s"
+        );
+        eprintln!("32 MiB synthetic analyze: {elapsed:?}");
+    }
+
+    #[test]
+    fn three_way_flags_checksum_only_differences() {
+        let mut a = analyze(Path::new("a.bin"), vec![0xFFu8; 4096]);
+        a.volumes = vec![FirmwareVolume {
+            offset: 0,
+            size: 4096,
+            header_size: 0x50,
+            checksum_ok: true,
+            files: Vec::new(),
+            depth: 0,
+            compressed: false,
+        }];
+        let mut data = a.data.clone();
+        data[0x20] = 0x00; // inside the volume header
+        let b = analyze(Path::new("b.bin"), data);
+        let mut b = b;
+        b.volumes = a.volumes.clone();
+        let tw = three_way(&a, &b, &a);
+        assert!(tw
+            .lines
+            .iter()
+            .any(|l| l.contains("identical except firmware-volume header checksums")));
     }
 }

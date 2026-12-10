@@ -158,6 +158,8 @@ pub const DEVICES: &[Device] = &[
     Device { vendor: "Lenovo", family: "ThinkBook 14 / 16 G7", kind: "Laptop", years: "2024-2026", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "SOIC-8 / WSON-8", voltage: "3.3 V", recovery: "Vendor recovery utility on a stick", notes: "Business line with Intel and AMD variants; capsules are signed (Boot Guard class protection)." },
     Device { vendor: "Lenovo", family: "Legion 5 / Legion 7 (2024-2025)", kind: "Gaming laptop", years: "2024-2025", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Vendor recovery tool", notes: "Gaming line including Slim/Pro variants; large images, EC firmware may live inside the BIOS image on AMD models." },
     Device { vendor: "Lenovo", family: "Yoga Slim 7i", kind: "Laptop", years: "2024-2026", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Vendor recovery utility on a stick", notes: "Thin consumer line; verify chip voltage from the marking (1.8 V parts appear on some variants)." },
+    Device { vendor: "Gigabyte", family: "AORUS gaming laptops", kind: "Laptop", years: "2018-2026", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Vendor recovery tool from a stick", notes: "Gaming line from the mainboard maker; embedded-controller firmware usually travels inside the BIOS image." },
+    Device { vendor: "HP", family: "Victus gaming", kind: "Laptop", years: "2021-2026", layout: Layout::IntelDescriptor, sizes_mb: &[16, 32], package: "WSON-8", voltage: "3.3 V", recovery: "Emergency recovery from a stick with a vendor folder layout", notes: "Consumer gaming sibling of the OMEN line; treat the image as signed until proven otherwise." },
 ];
 
 /// The companies that actually write PC firmware, and how to tell them apart.
@@ -331,6 +333,165 @@ pub fn by_vendor_hint(hint: &str) -> Vec<&'static Device> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// User databases (Sprint P3): slice-based lookups + JSON overrides.
+// Built-in < user; user wins on the same (vendor, family) key.
+// ---------------------------------------------------------------------------
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+pub fn vendors_present_in(devices: &[Device]) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::new();
+    for d in devices {
+        if !v.contains(&d.vendor) {
+            v.push(d.vendor);
+        }
+    }
+    v.sort_unstable();
+    v
+}
+
+pub fn search_in<'a>(devices: &'a [Device], query: &str, vendor: Option<&str>) -> Vec<&'a Device> {
+    let q = query.trim().to_lowercase();
+    devices
+        .iter()
+        .filter(|d| match vendor {
+            Some(v) => d.vendor == v,
+            None => true,
+        })
+        .filter(|d| {
+            q.is_empty()
+                || d.vendor.to_lowercase().contains(&q)
+                || d.family.to_lowercase().contains(&q)
+                || d.kind.to_lowercase().contains(&q)
+                || d.notes.to_lowercase().contains(&q)
+                || d.recovery.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+pub fn matching_size_in(devices: &[Device], size_bytes: usize) -> Vec<&Device> {
+    let mb = (size_bytes / (1024 * 1024)) as u32;
+    if mb == 0 {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| d.sizes_mb.contains(&mb))
+        .collect()
+}
+
+pub fn by_vendor_hint_in<'a>(devices: &'a [Device], hint: &str) -> Vec<&'a Device> {
+    let h = hint.trim().to_lowercase();
+    if h.is_empty() {
+        return Vec::new();
+    }
+    devices
+        .iter()
+        .filter(|d| d.vendor.to_lowercase().contains(&h) || h.contains(&d.vendor.to_lowercase()))
+        .collect()
+}
+
+pub fn merge_user_devices(base: &[Device], user: &[Device]) -> Vec<Device> {
+    let mut out: Vec<Device> = base.to_vec();
+    for u in user {
+        if let Some(slot) = out.iter_mut().find(|d| {
+            d.vendor.eq_ignore_ascii_case(u.vendor) && d.family.eq_ignore_ascii_case(u.family)
+        }) {
+            *slot = *u;
+        } else {
+            out.push(*u);
+        }
+    }
+    out
+}
+
+pub fn layout_from_str(text: &str) -> Option<Layout> {
+    let t = text.trim();
+    Some(match t {
+        "IntelDescriptor" | "Intel descriptor + regions" => Layout::IntelDescriptor,
+        "AmdSingle" | "Single BIOS region (AMD style)" => Layout::AmdSingle,
+        "AppleEfi" | "Apple EFI layout" => Layout::AppleEfi,
+        "Embedded" | "Embedded / single volume" => Layout::Embedded,
+        _ => return None,
+    })
+}
+
+/// Parse a user devices.json: an array of objects with vendor, family,
+/// kind, years, layout, sizes_mb, package, voltage, recovery, notes.
+/// Missing string fields default to "" (vendor/family are required).
+pub fn parse_user_devices(text: &str) -> Result<Vec<Device>, String> {
+    let root = crate::json::parse(text).map_err(|e| format!("devices.json: {e}"))?;
+    let arr = root
+        .as_arr()
+        .ok_or_else(|| "devices.json must be a JSON array".to_string())?;
+    let mut out = Vec::new();
+    for (i, entry) in arr.iter().enumerate() {
+        let get = |k: &str| {
+            entry
+                .get(k)
+                .and_then(crate::json::Json::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let vendor = get("vendor");
+        let family = get("family");
+        if vendor.is_empty() || family.is_empty() {
+            return Err(format!("devices.json entry {i} needs vendor and family"));
+        }
+        let layout_text = get("layout");
+        let layout = if layout_text.is_empty() {
+            Layout::Embedded
+        } else {
+            layout_from_str(&layout_text).ok_or_else(|| {
+                format!("devices.json entry {i} has unknown layout '{layout_text}'")
+            })?
+        };
+        let sizes: Vec<u32> = match entry.get("sizes_mb") {
+            Some(crate::json::Json::Arr(items)) => items
+                .iter()
+                .filter_map(crate::json::Json::as_u64)
+                .map(|n| n as u32)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let sizes_mb: &'static [u32] = Box::leak(sizes.into_boxed_slice());
+        out.push(Device {
+            vendor: leak_str(vendor),
+            family: leak_str(family),
+            kind: leak_str(get("kind")),
+            years: leak_str(get("years")),
+            layout,
+            sizes_mb,
+            package: leak_str(get("package")),
+            voltage: leak_str(get("voltage")),
+            recovery: leak_str(get("recovery")),
+            notes: leak_str(get("notes")),
+        });
+    }
+    Ok(out)
+}
+
+/// Load the optional user `devices.json` from the BCF config folder.
+/// Returns (entries, errors); a missing file is not an error.
+pub fn load_user_from_config() -> (Vec<Device>, Vec<String>) {
+    let Some(dir) = crate::ui_kit::config_dir() else {
+        return (Vec::new(), Vec::new());
+    };
+    let path = dir.join("devices.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_user_devices(&text) {
+            Ok(v) => (v, Vec::new()),
+            Err(e) => (Vec::new(), vec![format!("{}: {e}", path.display())]),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+        Err(e) => (Vec::new(), vec![format!("{}: {e}", path.display())]),
+    }
+}
+
+// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;

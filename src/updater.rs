@@ -383,6 +383,209 @@ pub fn expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Signed checksums (minisign): when a public key is embedded below, the
+// SHA256SUMS.txt is trusted only after its .minisig signature verifies
+// (see docs/SIGNING.md). While the key is empty, the historical
+// SHA-256-match-only behaviour is kept and Settings says so.
+// ---------------------------------------------------------------------------
+
+/// Embedded minisign public key: base64 of `"Ed" || key_id(8) ||
+/// public_key(32)`, exactly the second line of a `minisign.pub` file.
+/// Empty until the project owner generates a keypair and pastes the
+/// public half here (the private half lives only in CI secrets).
+pub const SIGNING_PUBLIC_KEY: &str = "";
+
+/// The release signature file name attached next to SHA256SUMS.txt.
+pub const SIGNATURE_FILE: &str = "SHA256SUMS.txt.minisig";
+
+pub fn signing_configured() -> bool {
+    !SIGNING_PUBLIC_KEY.trim().is_empty()
+}
+
+/// One honest line for Settings/About about the current trust state.
+pub fn signing_status_note() -> &'static str {
+    if signing_configured() {
+        "Release checksums are signed (minisign/Ed25519): BCF verifies the signature over SHA256SUMS.txt before trusting any hash."
+    } else {
+        "No signing key is configured in this build: downloads are verified by SHA-256 match against SHA256SUMS.txt only (see docs/SIGNING.md)."
+    }
+}
+
+#[cfg(test)]
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[cfg(test)]
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        let mut pad = 0usize;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+            } else if pad > 0 {
+                return None;
+            } else {
+                vals[i] = base64_value(c)?;
+            }
+        }
+        if pad > 2 {
+            return None;
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+struct Minisig {
+    algorithm: [u8; 2],
+    key_id: [u8; 8],
+    signature: [u8; 64],
+    trusted_comment: Vec<u8>,
+    global_signature: [u8; 64],
+}
+
+/// Parse a `.minisig` file: comment lines plus two base64 bodies
+/// (74-byte signature blob, 64-byte global signature). Tolerant of
+/// CRLF, blank lines and a missing trusted comment (then only the main
+/// signature is checked, matching minisign's own tolerance for legacy
+/// files; files written by current minisign always carry the comment).
+fn parse_minisig(text: &str) -> Option<Minisig> {
+    let mut bodies: Vec<String> = Vec::new();
+    let mut trusted: Vec<u8> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("trusted comment:") {
+            trusted = rest.strip_prefix(' ').unwrap_or(rest).as_bytes().to_vec();
+        } else if line.starts_with("untrusted comment:") || line.is_empty() {
+            continue;
+        } else {
+            bodies.push(line.to_string());
+        }
+    }
+    if bodies.len() != 2 {
+        return None;
+    }
+    let raw = base64_decode(&bodies[0])?;
+    let global = base64_decode(&bodies[1])?;
+    if raw.len() != 74 || global.len() != 64 {
+        return None;
+    }
+    let mut algorithm = [0u8; 2];
+    algorithm.copy_from_slice(&raw[0..2]);
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&raw[2..10]);
+    let mut signature = [0u8; 64];
+    signature.copy_from_slice(&raw[10..74]);
+    let mut global_signature = [0u8; 64];
+    global_signature.copy_from_slice(&global);
+    Some(Minisig {
+        algorithm,
+        key_id,
+        signature,
+        trusted_comment: trusted,
+        global_signature,
+    })
+}
+
+/// Verify `message` (the exact SHA256SUMS.txt bytes) against a minisig
+/// under the embedded-style public key blob. Supports the current "ED"
+/// format (Ed25519 over BLAKE2b-512 of the message) and the legacy "Ed"
+/// format (Ed25519 over the raw message), checks the key id, and checks
+/// the trusted-comment global signature whenever one is present.
+pub fn verify_minisig(
+    public_key_b64: &str,
+    message: &[u8],
+    minisig_text: &str,
+) -> Result<(), String> {
+    let raw_pk = base64_decode(public_key_b64.trim())
+        .ok_or_else(|| "the embedded signing key is not valid base64".to_string())?;
+    if raw_pk.len() != 42 || &raw_pk[0..2] != b"Ed" {
+        return Err("the embedded signing key has an unexpected shape".to_string());
+    }
+    let mut pk_bytes = [0u8; 32];
+    pk_bytes.copy_from_slice(&raw_pk[10..42]);
+    use ed25519_dalek::Verifier;
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&pk_bytes)
+        .map_err(|_| "the embedded signing key is not a valid Ed25519 key".to_string())?;
+
+    let sig = parse_minisig(minisig_text)
+        .ok_or_else(|| "the release signature file could not be understood".to_string())?;
+    if sig.key_id != raw_pk[2..10] {
+        return Err("the release signature was made by a different key".to_string());
+    }
+    let signed_message: Vec<u8> = if &sig.algorithm == b"ED" {
+        use blake2::Digest;
+        blake2::Blake2b512::digest(message).to_vec()
+    } else if &sig.algorithm == b"Ed" {
+        message.to_vec()
+    } else {
+        return Err("the release signature uses an unknown minisign algorithm".to_string());
+    };
+    let signature = ed25519_dalek::Signature::from_bytes(&sig.signature);
+    verifying_key
+        .verify(&signed_message, &signature)
+        .map_err(|_| "the release signature does not match SHA256SUMS.txt".to_string())?;
+
+    if !sig.trusted_comment.is_empty() {
+        let mut global_message = sig.signature.to_vec();
+        global_message.extend_from_slice(&sig.trusted_comment);
+        let global = ed25519_dalek::Signature::from_bytes(&sig.global_signature);
+        verifying_key
+            .verify(&global_message, &global)
+            .map_err(|_| "the release signature's trusted comment is forged".to_string())?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Minimal GitHub release JSON parsing (hand-written; no serde_json dep)
 // ---------------------------------------------------------------------------
 
@@ -656,6 +859,22 @@ pub fn download_verified_asset(release: &ReleaseInfo, asset: &Asset) -> Result<V
     })?;
     let agent = download_agent();
     let sums_bytes = http_get_bytes(&agent, &sums_asset.browser_download_url, MAX_SUMS_BYTES)?;
+    // When this build has an embedded signing key, the checksums file
+    // itself must verify first — a hash list from anyone else is not
+    // trusted. Without a configured key the SHA-256 match below is the
+    // only check, exactly as before (Settings says which state we are in).
+    if signing_configured() {
+        let sig_asset = find_asset(release, SIGNATURE_FILE).ok_or_else(|| {
+            "this release has no SHA256SUMS.txt.minisig, so the signed checksums cannot be verified and nothing was installed"
+                .to_string()
+        })?;
+        let sig_bytes = http_get_bytes(&agent, &sig_asset.browser_download_url, MAX_SUMS_BYTES)?;
+        verify_minisig(
+            SIGNING_PUBLIC_KEY,
+            &sums_bytes,
+            &String::from_utf8_lossy(&sig_bytes),
+        )?;
+    }
     let sums_text = String::from_utf8_lossy(&sums_bytes);
     let expected = expected_sha256(&sums_text, &asset.name)
         .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", asset.name))?;
@@ -944,8 +1163,10 @@ mod tests {
 
     #[test]
     fn throttle_and_dismiss_logic() {
-        let mut s = UpdateSettings::default();
-        s.last_checked = 1_000_000;
+        let mut s = UpdateSettings {
+            last_checked: 1_000_000,
+            ..Default::default()
+        };
         assert!(!should_auto_check(&s, 1_000_000));
         assert!(!should_auto_check(&s, 1_000_000 + CHECK_INTERVAL_SECS - 1));
         assert!(should_auto_check(&s, 1_000_000 + CHECK_INTERVAL_SECS));
@@ -956,8 +1177,10 @@ mod tests {
         s.check_on_startup = false;
         assert!(!should_auto_check(&s, 9_999_999_999));
 
-        let mut s2 = UpdateSettings::default();
-        s2.dismissed = "v1.3.0".to_string();
+        let s2 = UpdateSettings {
+            dismissed: "v1.3.0".to_string(),
+            ..Default::default()
+        };
         let r = fake_release();
         assert!(is_dismissed(&s2, "v1.3.0"));
         assert!(is_dismissed(&s2, "1.3.0")); // v-prefix-insensitive
@@ -1066,5 +1289,66 @@ mod tests {
         let exe = Path::new("bcf.exe");
         assert!(install_downloaded_bytes(b"x", &r, "macos", exe, None).is_err());
         assert!(install_downloaded_bytes(b"x", &r, "linux", exe, None).is_err());
+    }
+
+    #[test]
+    fn minisig_verifies_with_throwaway_test_key() {
+        use ed25519_dalek::Signer;
+        // Throwaway deterministic test keypair — never a production key.
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let key_id = [0xABu8; 8];
+        let mut pk_blob = Vec::new();
+        pk_blob.extend_from_slice(b"Ed");
+        pk_blob.extend_from_slice(&key_id);
+        pk_blob.extend_from_slice(&signing.verifying_key().to_bytes());
+        let public_b64 = base64_encode(&pk_blob);
+
+        let message = b"abc123 *bcf-1.3.0-windows-x64.exe\n";
+        let trusted = "timestamp:1700000000\tBCF test signature";
+        let make_minisig = |algorithm: &[u8; 2], signed: &[u8]| -> String {
+            let signature = signing.sign(signed);
+            let mut blob = Vec::new();
+            blob.extend_from_slice(algorithm);
+            blob.extend_from_slice(&key_id);
+            blob.extend_from_slice(&signature.to_bytes());
+            let mut global_msg = signature.to_bytes().to_vec();
+            global_msg.extend_from_slice(trusted.as_bytes());
+            let global = signing.sign(&global_msg);
+            format!(
+                "untrusted comment: signature from minisign secret key\n{}\ntrusted comment: {}\n{}\n",
+                base64_encode(&blob),
+                trusted,
+                base64_encode(&global.to_bytes())
+            )
+        };
+
+        // Current "ED" format: sign BLAKE2b-512(message).
+        use blake2::Digest;
+        let digest = blake2::Blake2b512::digest(message);
+        let minisig = make_minisig(b"ED", &digest);
+        assert!(verify_minisig(&public_b64, message, &minisig).is_ok());
+        // Tampered message and wrong key are both rejected.
+        assert!(verify_minisig(
+            &public_b64,
+            b"deadbeef *bcf-1.3.0-windows-x64.exe\n",
+            &minisig
+        )
+        .is_err());
+        let other = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let mut other_blob = Vec::new();
+        other_blob.extend_from_slice(b"Ed");
+        other_blob.extend_from_slice(&key_id);
+        other_blob.extend_from_slice(&other.verifying_key().to_bytes());
+        assert!(verify_minisig(&base64_encode(&other_blob), message, &minisig).is_err());
+        // Legacy "Ed" format signs the raw message.
+        let legacy = make_minisig(b"Ed", message);
+        assert!(verify_minisig(&public_b64, message, &legacy).is_ok());
+        // Truncated / forged-comment files are rejected.
+        assert!(verify_minisig(&public_b64, message, "garbage\n").is_err());
+        let forged = minisig.replace("timestamp:1700000000", "timestamp:1900000000");
+        assert!(verify_minisig(&public_b64, message, &forged).is_err());
+        // The shipped build has no key configured yet, and says so.
+        assert!(!signing_configured());
+        assert!(signing_status_note().contains("SHA-256 match"));
     }
 }

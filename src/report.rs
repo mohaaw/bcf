@@ -171,6 +171,327 @@ pub fn diff_report(a: &FirmwareImage, b: &FirmwareImage, diff: &DiffResult) -> S
     s
 }
 
+// ---------------------------------------------------------------------------
+// HTML reports (Sprint O2): one self-contained file, inline CSS, region map
+// as an inline SVG bar. For PDF, open the .html file and use the browser's
+// "Print to PDF" — BCF deliberately does not embed a PDF engine.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReportKind {
+    Markdown,
+    Html,
+}
+
+impl ReportKind {
+    pub fn from_extension(path: &std::path::Path) -> Self {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") => {
+                ReportKind::Html
+            }
+            _ => ReportKind::Markdown,
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "markdown" | "md" => Some(ReportKind::Markdown),
+            "html" | "htm" => Some(ReportKind::Html),
+            _ => None,
+        }
+    }
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+const REGION_PALETTE: [&str; 8] = [
+    "#3f9cf2", "#4cc27a", "#e6b84c", "#e06c6c", "#9c7ae0", "#e07ac0", "#4cc2c2", "#8a93a6",
+];
+
+/// Inline SVG bar showing where each descriptor region sits in the file.
+fn region_bar_svg(img: &FirmwareImage) -> String {
+    let total = img.size().max(1) as f64;
+    let width = 720.0f64;
+    let mut svg = String::new();
+    svg.push_str(
+        "<svg width=\"720\" height=\"22\" viewBox=\"0 0 720 22\" role=\"img\" aria-label=\"Region map\">",
+    );
+    svg.push_str("<rect x=\"0\" y=\"2\" width=\"720\" height=\"18\" fill=\"#e6ebf3\"/>");
+    if img.regions.is_empty() {
+        svg.push_str(&format!(
+            "<text x=\"4\" y=\"15\" font-size=\"10\" fill=\"#5a6577\">No descriptor regions mapped ({} bytes)</text>",
+            img.size()
+        ));
+    } else {
+        for (i, r) in img.regions.iter().enumerate() {
+            let x = r.start as f64 / total * width;
+            let w = ((r.end.saturating_sub(r.start)) as f64 / total * width).max(1.0);
+            let color = REGION_PALETTE[i % REGION_PALETTE.len()];
+            svg.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"2\" width=\"{w:.1}\" height=\"18\" fill=\"{color}\"><title>{} ({}) 0x{:08X}..0x{:08X}</title></rect>",
+                html_escape(&format!("{} {}", r.index, r.name)),
+                crate::firmware::format_size(r.size()),
+                r.start,
+                r.end
+            ));
+        }
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+const REPORT_CSS: &str = "\
+body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;margin:2em auto;max-width:900px;padding:0 1em;color:#16202e;background:#fff}\
+h1{font-size:1.5em}h2{font-size:1.15em;margin-top:1.6em;border-bottom:1px solid #d8e0ec;padding-bottom:.2em}\
+table{border-collapse:collapse;margin:.6em 0}th,td{border:1px solid #d8e0ec;padding:.3em .6em;text-align:left;font-size:.92em}\
+th{background:#eef3fa}code,.mono{font-family:ui-monospace,Consolas,monospace}\
+dl{display:grid;grid-template-columns:max-content 1fr;gap:.25em 1em}dt{font-weight:600}dd{margin:0}\
+.warn{color:#9a6a00}.bad{color:#b03030}.foot{color:#6a7688;font-size:.85em;margin-top:2em}";
+
+pub fn image_report_html(img: &FirmwareImage) -> String {
+    let mut s = String::new();
+    s.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    s.push_str(&format!(
+        "<title>BCF firmware report — {}</title>",
+        html_escape(&img.display_name())
+    ));
+    s.push_str(&format!("<style>{REPORT_CSS}</style></head><body>\n"));
+    s.push_str(&format!(
+        "<h1>Firmware report — {}</h1>\n",
+        html_escape(&img.display_name())
+    ));
+
+    let mut rows: Vec<(String, String)> = vec![
+        (
+            "Size".to_string(),
+            format!(
+                "{} ({} bytes)",
+                crate::firmware::format_size(img.size()),
+                img.size()
+            ),
+        ),
+        ("Detected".to_string(), img.platform.label().to_string()),
+    ];
+    if let Some(v) = &img.bios_vendor {
+        rows.push(("BIOS maker".to_string(), v.clone()));
+    }
+    if let Some(v) = &img.vendor {
+        rows.push(("Vendor hint".to_string(), v.clone()));
+    }
+    if let Some(f) = &img.family {
+        rows.push(("Family hint".to_string(), f.clone()));
+    }
+    if let Some(v) = &img.version {
+        rows.push(("Version hint".to_string(), v.clone()));
+    }
+    if let Some(v) = &img.me_version {
+        rows.push(("Management Engine / TXE".to_string(), v.clone()));
+    }
+    if let Some(v) = &img.cse_manifest {
+        rows.push(("CSME manifest".to_string(), v.clone()));
+    }
+    if !img.protections.is_empty() {
+        rows.push((
+            "Protections detected".to_string(),
+            img.protections.join(", "),
+        ));
+    }
+    if !img.microcodes.is_empty() {
+        rows.push((
+            "Intel microcode updates".to_string(),
+            format!(
+                "{} (newest {})",
+                img.microcodes.len(),
+                img.microcodes
+                    .iter()
+                    .map(|m| m.date_text())
+                    .filter(|d| !d.is_empty())
+                    .max()
+                    .unwrap_or_else(|| "-".to_string())
+            ),
+        ));
+    }
+    rows.push(("SHA-256".to_string(), img.checksums.sha256_hex()));
+    rows.push((
+        "Checksum8 / Checksum16".to_string(),
+        format!(
+            "0x{:02X} / 0x{:04X}",
+            img.checksums.sum8, img.checksums.sum16
+        ),
+    ));
+    s.push_str("<dl>");
+    for (key, value) in &rows {
+        s.push_str(&format!(
+            "<dt>{}</dt><dd class=\"mono\">{}</dd>",
+            html_escape(key),
+            html_escape(value)
+        ));
+    }
+    s.push_str("</dl>\n");
+
+    s.push_str("<h2>Region map</h2>\n");
+    s.push_str(&region_bar_svg(img));
+    s.push('\n');
+    if !img.regions.is_empty() {
+        s.push_str(
+            "<table><tr><th>#</th><th>Region</th><th>Start</th><th>End</th><th>Size</th></tr>",
+        );
+        for r in &img.regions {
+            s.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td class=\"mono\">0x{:08X}</td><td class=\"mono\">0x{:08X}</td><td>{}</td></tr>",
+                r.index,
+                html_escape(&r.name),
+                r.start,
+                r.end,
+                crate::firmware::format_size(r.size())
+            ));
+        }
+        s.push_str("</table>\n");
+    }
+
+    if !img.volumes.is_empty() {
+        s.push_str("<h2>Firmware volumes</h2><ul>");
+        for (i, v) in img.volumes.iter().enumerate() {
+            s.push_str(&format!(
+                "<li>Volume {} at <span class=\"mono\">0x{:08X}</span>, {}, {} files, header checksum {}{}</li>",
+                i + 1,
+                v.offset,
+                crate::firmware::format_size(v.size),
+                v.files.len(),
+                if v.checksum_ok { "ok" } else { "mismatch" },
+                if v.compressed { " (expanded from compressed data)" } else { "" }
+            ));
+        }
+        s.push_str("</ul>\n");
+    }
+
+    let vendor_rows = crate::protect::vendor_info_rows(img);
+    if !vendor_rows.is_empty() {
+        s.push_str("<h2>Vendor BIOS info</h2><table><tr><th>Item</th><th>Evidence</th></tr>");
+        for (k, v) in &vendor_rows {
+            s.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td></tr>",
+                html_escape(k),
+                html_escape(v)
+            ));
+        }
+        s.push_str("</table>\n");
+    }
+
+    let findings = crate::protect::detect(img);
+    if !findings.is_empty() {
+        s.push_str("<h2>Lock and protection detection (detection only)</h2>");
+        s.push_str("<p>BCF reports presence and the legitimate owner-recovery route. It does not read secret values, generate codes, or remove locks, enrollment or persistence modules.</p><ul>");
+        for f in &findings {
+            s.push_str(&format!(
+                "<li><strong>{}</strong> — {}.<br>What this means: {}<br>{}</li>",
+                html_escape(&f.title),
+                html_escape(&f.evidence),
+                html_escape(&f.explanation),
+                html_escape(&f.recovery)
+            ));
+        }
+        s.push_str("</ul>\n");
+    }
+
+    if !img.warnings.is_empty() {
+        s.push_str("<h2 class=\"warn\">Warnings</h2><ul>");
+        for w in &img.warnings {
+            s.push_str(&format!("<li>{}</li>", html_escape(w)));
+        }
+        s.push_str("</ul>\n");
+    }
+    if !img.notes.is_empty() {
+        s.push_str("<h2>Notes</h2><ul>");
+        for n in &img.notes {
+            s.push_str(&format!("<li>{}</li>", html_escape(n)));
+        }
+        s.push_str("</ul>\n");
+    }
+
+    s.push_str("<p class=\"foot\">Generated by BCF (BIOS Creator and Fixer), an open-source firmware inspector. Read-only: the original file was not modified. For a PDF copy, use your browser's Print → Save as PDF.</p>\n</body></html>\n");
+    s
+}
+
+pub fn diff_report_html(a: &FirmwareImage, b: &FirmwareImage, diff: &DiffResult) -> String {
+    let mut s = String::new();
+    s.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">");
+    s.push_str("<title>BCF comparison report</title>");
+    s.push_str(&format!("<style>{REPORT_CSS}</style></head><body>\n"));
+    s.push_str("<h1>Comparison report</h1><dl>");
+    s.push_str(&format!(
+        "<dt>A</dt><dd>{} ({})</dd><dt>B</dt><dd>{} ({})</dd><dt>Bytes that differ</dt><dd>{}</dd><dt>Blocks that differ</dt><dd>{}</dd>",
+        html_escape(&a.display_name()),
+        crate::firmware::format_size(a.size()),
+        html_escape(&b.display_name()),
+        crate::firmware::format_size(b.size()),
+        diff.changed,
+        diff.total_blocks
+    ));
+    s.push_str("</dl>\n");
+    if diff.changed == 0 {
+        s.push_str("<p>The two files are identical.</p>");
+    } else {
+        s.push_str("<table><tr><th>Start</th><th>Length</th><th>Region</th></tr>");
+        for block in diff.blocks.iter().take(200) {
+            let region = a
+                .region_at(block.start)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| "-".to_string());
+            s.push_str(&format!(
+                "<tr><td class=\"mono\">0x{:08X}</td><td>{}</td><td>{}</td></tr>",
+                block.start,
+                block.len,
+                html_escape(&region)
+            ));
+        }
+        s.push_str("</table>");
+        if diff.total_blocks > diff.blocks.len() {
+            s.push_str(&format!(
+                "<p>(Showing {} of {} blocks.)</p>",
+                diff.blocks.len().min(200),
+                diff.total_blocks
+            ));
+        }
+    }
+    s.push_str("<p class=\"foot\">Generated by BCF. For a PDF copy, use your browser's Print → Save as PDF.</p>\n</body></html>\n");
+    s
+}
+
+/// Render an image report in the requested kind.
+pub fn image_report_kind(img: &FirmwareImage, kind: ReportKind) -> String {
+    match kind {
+        ReportKind::Markdown => image_report(img),
+        ReportKind::Html => image_report_html(img),
+    }
+}
+
+/// Render a comparison report in the requested kind.
+pub fn diff_report_kind(
+    a: &FirmwareImage,
+    b: &FirmwareImage,
+    diff: &DiffResult,
+    kind: ReportKind,
+) -> String {
+    match kind {
+        ReportKind::Markdown => diff_report(a, b, diff),
+        ReportKind::Html => diff_report_html(a, b, diff),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +529,46 @@ mod tests {
         let diff = crate::firmware::compare(&a.data, &b.data);
         let text = diff_report(&a, &b, &diff);
         assert!(text.contains("0x00000064") || text.contains("Bytes that differ: 1"));
+    }
+
+    #[test]
+    fn html_report_is_self_contained_and_escaped() {
+        let img = sample();
+        let html = image_report_html(&img);
+        assert!(html.starts_with("<!DOCTYPE html>"));
+        assert!(html.contains("<style>"));
+        assert!(html.contains("Region map"));
+        assert!(html.contains("<svg"));
+        assert!(html.contains("SHA-256"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+        // Kind dispatch matches by extension.
+        assert_eq!(
+            ReportKind::from_extension(Path::new("r.html")),
+            ReportKind::Html
+        );
+        assert_eq!(
+            ReportKind::from_extension(Path::new("r.md")),
+            ReportKind::Markdown
+        );
+        assert_eq!(ReportKind::parse("HTML"), Some(ReportKind::Html));
+        assert_eq!(ReportKind::parse("pdf"), None);
+        // A hostile filename is escaped, not injected.
+        let evil = crate::firmware::analyze(Path::new("x<script>alert.bin"), vec![0xFFu8; 64]);
+        let html = image_report_html(&evil);
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn html_diff_report_lists_blocks() {
+        let a = sample();
+        let mut data = a.data.clone();
+        data[7] = 0x00;
+        let b = crate::firmware::analyze(Path::new("other.bin"), data);
+        let diff = crate::firmware::compare(&a.data, &b.data);
+        let html = diff_report_kind(&a, &b, &diff, ReportKind::Html);
+        assert!(html.contains("Bytes that differ"));
+        assert!(html.contains("0x00000007"));
     }
 }

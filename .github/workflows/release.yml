@@ -253,6 +253,21 @@ jobs:
           cat artifacts/SHA256SUMS-*/SHA256SUMS.txt > SHA256SUMS.txt
           sort -u SHA256SUMS.txt -o SHA256SUMS.txt
           cat SHA256SUMS.txt
+      # Optional minisign signature over the combined checksums (see
+      # docs/SIGNING.md). Runs only when the owner has configured the
+      # BCF_SIGNING_KEY secret; when absent the release proceeds exactly
+      # as before and must never fail because the key is missing.
+      - name: Sign checksums (minisign, only if configured)
+        if: ${{ secrets.BCF_SIGNING_KEY != '' }}
+        env:
+          BCF_SIGNING_KEY: ${{ secrets.BCF_SIGNING_KEY }}
+        run: |
+          printf '%s' "$BCF_SIGNING_KEY" | base64 -d > /tmp/minisign.key
+          chmod 600 /tmp/minisign.key
+          cargo install minisign --locked
+          ~/.cargo/bin/minisign -S -s /tmp/minisign.key -x SHA256SUMS.txt.minisig -m SHA256SUMS.txt -t "timestamp:$(date +%s)"
+          shred -u /tmp/minisign.key
+          cat SHA256SUMS.txt.minisig
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
@@ -263,3 +278,9 @@ jobs:
             artifacts/*/*.AppImage
             artifacts/*/*.dmg
             SHA256SUMS.txt
+      - name: Upload checksum signature (only if signed)
+        if: ${{ hashFiles('SHA256SUMS.txt.minisig') != '' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            SHA256SUMS.txt.minisig

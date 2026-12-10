@@ -1,0 +1,30 @@
+# Flatpak manifest template for BCF.
+# Replace REPLACE_ME_* (commit + sha256 from SHA256SUMS.txt), build with:
+#   flatpak-builder --install --user build-dir packaging/flatpak/io.github.mohaaw.bcf.yml
+# then submit to flathub/flathub per PACKAGING.md. Network is shared only
+# because the opt-in Downloads/update features need it; the app itself
+# defaults to zero network calls (Settings -> Online features, OFF).
+app-id: io.github.mohaaw.bcf
+runtime: org.freedesktop.Platform
+runtime-version: "24.08"
+sdk: org.freedesktop.Sdk
+command: bcf
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --filesystem=home
+modules:
+  - name: bcf
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 bcf /app/bin/bcf
+      - install -Dm644 packaging/linux/bcf.desktop /app/share/applications/io.github.mohaaw.bcf.desktop
+      - install -Dm644 assets/bcf.png /app/share/icons/hicolor/512x512/apps/io.github.mohaaw.bcf.png
+      - install -Dm644 packaging/flatpak/io.github.mohaaw.bcf.metainfo.xml /app/share/metainfo/io.github.mohaaw.bcf.metainfo.xml
+    sources:
+      - type: file
+        url: https://github.com/mohaaw/bcf/releases/download/vREPLACE_ME_VERSION/bcf-REPLACE_ME_VERSION-linux-x64
+        sha256: REPLACE_ME_SHA256_OF_LINUX_BINARY

@@ -35,8 +35,8 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 |--------|-----|
 | Windows only | **Windows, macOS, Linux** (native GUI on all three) |
 | Opaque operations | **Plain-language explanations** for every finding |
-| Limited device support | **81 machine families** across 32 vendors, incl. 2025 HP/Dell/Lenovo lines |
-| No chip database | **58 SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
+| Limited device support | **83 machine families** across 32 vendors, incl. 2025 HP/Dell/Lenovo lines |
+| No chip database | **59 SPI flash chips** with full specs (JEDEC ID, voltage, erase geometry, programmer needs) |
 | Licence keys / paid tiers | **Completely free, MIT licensed** — no keys, no accounts, no tracking (the optional update check is disclosed under [Safety](#updates-and-privacy)) |
 | Single-purpose | **Unified toolkit**: inspect, extract, compare, repair, learn |
 
@@ -102,7 +102,9 @@ These are standard OS protections for unsigned software. **Code signing certific
 ### ⚖️ Compare & Report
 - **Byte-level comparison** of two images with region-aware difference map
 - Side-by-side hex view of changed blocks
-- **Markdown reports:** full image report (regions, volumes, checksums, warnings) or comparison diff
+- **Three-way compare:** a third image in the same view, with per-region change counts for every pair
+- **Undo / redo** (`Ctrl+Z` / `Ctrl+Shift+Z`) for edits, workspace **sessions** (save which files are open — paths and hashes only, never firmware bytes), and **batch tools** (analyse a whole folder to a table/CSV, or extract one region from every file)
+- **Markdown and HTML reports:** full image report (regions, volumes, checksums, warnings) or comparison diff; HTML reports are self-contained and printable to PDF from the browser
 - Copy buttons for hashes, strings, offsets
 
 ### 🛠️ Create & Repair (All Operations Write NEW Files)
@@ -130,10 +132,11 @@ These are standard OS protections for unsigned software. **Code signing certific
 | **VSS store backup/restore** | Export a settings store (raw bytes + sidecar) and restore it into a target image at the same store offset, size-validated |
 
 ### 📚 Know Before You Flash (Built-in Reference)
-- **81 machine families** / 32 vendors: ThinkPad (incl. X1 Carbon G12/G13, T14 Gen 5/6), Latitude/Dell Pro, XPS 9440/9640, EliteBook X G1i/G1a, ZBook Fury G11, OMEN 16/17, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
-- **58 SPI flash chips:** Capacity, voltage, package, JEDEC ID, erase geometry, page size, **programmer/adapter requirements**
+- **83 machine families** / 32 vendors: ThinkPad (incl. X1 Carbon G12/G13, T14 Gen 5/6), Latitude/Dell Pro, XPS 9440/9640, EliteBook X G1i/G1a, ZBook Fury G11, OMEN 16/17, Victus, AORUS, Chromebook, Surface, Steam Deck, Framework, System76, Purism, servers, routers, NAS, ARM boards, and more
+- **59 SPI flash chips:** Capacity, voltage, package, JEDEC ID, erase geometry, page size, **programmer/adapter requirements**
 - **12 BIOS maker profiles:** How to recognise each firmware family, its layout, its update file and its recovery route
-- **30 guide articles** + **53-term glossary**: Layouts, flashing, recovery, security (Sure Start, CSME 16–21, LVFS), privacy, voltage safety, legal boundaries
+- **33 guide articles** + **55-term glossary**: Layouts, flashing, recovery, security (Sure Start, CSME 16–21, LVFS), privacy, voltage safety, legal boundaries
+- **Your own data files (optional):** drop `devices.json`, `chips.json`, `cse-db.json` or Markdown guides into the BCF settings folder and they merge over the built-ins (Settings → *Your own reference data* shows counts and any load errors)
 - **JEDEC ID lookup** in-app
 
 ### ⚡ Modern UX
@@ -144,6 +147,8 @@ These are standard OS protections for unsigned software. **Code signing certific
 - **Filter pills, expandable activity log, copy buttons, recent files**
 - **Full-window drag-and-drop** — drop any file to open
 - **Light/dark theme, text scaling, reduced motion** — saved locally
+- **English / العربية interface** (Settings → Language; Arabic font bundled under the OFL), **accent colour presets + custom `#RRGGBB`**, control density, and a collapsible icon-only sidebar
+- **Plain-language Overview verdict:** an *In short* box says what the file is, whether it looks protected, and where to go next
 - **Built-in file browser** on every open/save — no path typing
 - **Update checker** — a quiet notify-only check for a newer GitHub release (dismissible banner, manual check in Settings/About), with optional checksum-verified automatic install on Windows portable / Linux AppImage builds; macOS stays notify-only. See [Updates and privacy](#updates-and-privacy)
 - **Downloads tab (opt-in, off by default)** — vendor support-page links (HP SoftPaq, Dell, Lenovo, Samsung, Apple), Microsoft Update Catalog search page, and a direct-download manager with progress and SHA-256, plus an optional folder watcher that politely offers to open new firmware-like files. **Online features are off until you turn them on in Settings; while off, BCF makes zero network calls**
@@ -274,6 +279,25 @@ flowchart TD
 
 ---
 
+## 💻 Command line
+
+The same binary works without the GUI (`bcf --help` for the full text).
+Exit codes: `0` ok, `2` usage error, `3` input error.
+
+```sh
+bcf analyze <file> [--json] [--report out.md|out.html] [--html]
+bcf compare <a> <b> [--json] [--report out.md|out.html] [--html]
+bcf extract <file> --region <name|index> <out>
+bcf extract <file> --blob <index> <out>
+bcf stock <package> [--list] [--extract <index> <out>]
+bcf check-updates [--json]
+bcf --help | --version
+```
+
+`--json` schemas are stable: `analyze` → `{file,size,sha256,platform,vendor,family,version,bios_vendor,me_version,descriptor,protections,regions,volumes,microcodes,warnings}`; `compare` → `{a,b,identical,changed_bytes,blocks,total_blocks}`; `stock` → a list of `{index,kind,offset,size,detail}`. The CLI respects the same Settings toggles as the GUI — with Online features off (the default) it makes zero network calls.
+
+---
+
 ## 🔨 Building from Source
 
 ```sh
@@ -290,7 +314,7 @@ source "$HOME/.cargo/env"
 # 4. Build release
 cargo build --release
 
-# 5. Run tests (127 unit tests)
+# 5. Run tests (180 tests: 170 unit + 10 crash-safety integration)
 cargo test
 
 # 6. Run
@@ -334,17 +358,17 @@ cargo test
 ## 🛣️ Roadmap
 
 - [ ] ARM64 Windows build
-- [ ] Flatpak / Snap / AppImage
+- [ ] Flatpak / Snap store submissions (templates ready in `packaging/` — see [PACKAGING.md](PACKAGING.md); needs store accounts)
 - [x] More vendor package formats (Dell HDR/PFS, HP SoftPaq/@AMI, PFAT, MSZIP cabinets)
 - [x] Intel CSME manifest parsing (generations 11–21)
 - [x] Apple PBZX decoding (plain / XZ-LZMA2 / raw LZMA chunks)
 - [x] Opt-in downloads + vendor pages (default off, master toggle)
 - [x] PCI option-ROM scan, CSE module extraction, lock-detection report
 - [ ] AMD PSP region parsing
-- [ ] CLI mode (`bcf analyze|compare|extract|stock --json`)
-- [ ] Plugin API for custom region handlers
-- [ ] Localization (i18n)
-- [ ] CLI mode for automation
+- [x] CLI mode (`bcf analyze|compare|extract|stock --json`)
+- [x] Plugin system (safe subset): parser trait + JSON signature-descriptor plugins; native-code loading deliberately not shipped (see `docs/PLUGINS.md`)
+- [x] Localization (i18n): English + العربية for the main chrome, OFL Arabic font bundled
+- [x] Undo/redo, sessions, batch tools, three-way compare, HTML reports, diagnostics bundle
 
 ---
 

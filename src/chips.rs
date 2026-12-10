@@ -100,6 +100,18 @@ pub const CHIPS: &[Chip] = &[
     },
     Chip {
         vendor: "Winbond",
+        part: "W25Q128FW",
+        megabytes: 16,
+        voltage: "1.65-1.95 V",
+        package: "SOIC-8 / WSON-8",
+        jedec: "EF 60 18",
+        sector_kb: 4,
+        page_bytes: 256,
+        programmer: "1.8 V adapter required",
+        notes: "Low-voltage 16 MB sibling of the W25Q128JV; check the marking — JV is 3.3 V, FW is 1.8 V.",
+    },
+    Chip {
+        vendor: "Winbond",
         part: "W25Q512JV",
         megabytes: 64,
         voltage: "2.7-3.6 V",
@@ -425,6 +437,18 @@ pub const CHIPS: &[Chip] = &[
         page_bytes: 256,
         programmer: "3.3 V programmer",
         notes: "16 MB part.",
+    },
+    Chip {
+        vendor: "ISSI",
+        part: "IS25LP256",
+        megabytes: 32,
+        voltage: "2.3-3.6 V",
+        package: "SOIC-8 / WSON-8",
+        jedec: "9D 60 19",
+        sector_kb: 4,
+        page_bytes: 256,
+        programmer: "3.3 V programmer",
+        notes: "32 MB part; the LP256 often appears on boards that moved up from a 16 MB LP128.",
     },
     Chip {
         vendor: "ISSI",
@@ -775,6 +799,152 @@ pub fn by_jedec(id: &[u8]) -> Option<&'static Chip> {
     CHIPS.iter().find(|c| c.jedec == want)
 }
 
+// ---------------------------------------------------------------------------
+// User databases (Sprint P3): slice-based lookups + JSON overrides.
+// Built-in < user; user wins on the same JEDEC id.
+// ---------------------------------------------------------------------------
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+pub fn vendors_present_in(chips: &[Chip]) -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = Vec::new();
+    for c in chips {
+        if !v.contains(&c.vendor) {
+            v.push(c.vendor);
+        }
+    }
+    v.sort_unstable();
+    v
+}
+
+pub fn search_in<'a>(chips: &'a [Chip], query: &str, vendor: Option<&str>) -> Vec<&'a Chip> {
+    let q = query.trim().to_lowercase();
+    chips
+        .iter()
+        .filter(|c| match vendor {
+            Some(v) => c.vendor == v,
+            None => true,
+        })
+        .filter(|c| {
+            q.is_empty()
+                || c.vendor.to_lowercase().contains(&q)
+                || c.part.to_lowercase().contains(&q)
+                || c.jedec.to_lowercase().contains(&q)
+                || c.voltage.to_lowercase().contains(&q)
+                || c.package.to_lowercase().contains(&q)
+                || c.notes.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+pub fn matching_size_in(chips: &[Chip], size_bytes: usize) -> Vec<&Chip> {
+    let mb = size_bytes / (1024 * 1024);
+    if mb == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<&Chip> = chips
+        .iter()
+        .filter(|c| c.megabytes as usize == mb)
+        .collect();
+    out.sort_by_key(|c| (c.vendor, c.part));
+    out
+}
+
+pub fn by_jedec_in<'a>(chips: &'a [Chip], id: &[u8]) -> Option<&'a Chip> {
+    if id.len() < 3 {
+        return None;
+    }
+    let want = format!("{:02X} {:02X} {:02X}", id[0], id[1], id[2]);
+    chips.iter().find(|c| c.jedec == want)
+}
+
+fn normalize_jedec(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+pub fn merge_user_chips(base: &[Chip], user: &[Chip]) -> Vec<Chip> {
+    let mut out: Vec<Chip> = base.to_vec();
+    for u in user {
+        let key = normalize_jedec(u.jedec);
+        if let Some(slot) = out
+            .iter_mut()
+            .find(|c| normalize_jedec(c.jedec) == key && !key.is_empty())
+        {
+            *slot = *u;
+        } else {
+            out.push(*u);
+        }
+    }
+    out
+}
+
+/// Parse a user chips.json: an array of objects with vendor, part,
+/// megabytes, voltage, package, jedec, sector_kb, page_bytes,
+/// programmer, notes.
+pub fn parse_user_chips(text: &str) -> Result<Vec<Chip>, String> {
+    let root = crate::json::parse(text).map_err(|e| format!("chips.json: {e}"))?;
+    let arr = root
+        .as_arr()
+        .ok_or_else(|| "chips.json must be a JSON array".to_string())?;
+    let mut out = Vec::new();
+    for (i, entry) in arr.iter().enumerate() {
+        let get = |k: &str| {
+            entry
+                .get(k)
+                .and_then(crate::json::Json::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        let num = |k: &str| {
+            entry
+                .get(k)
+                .and_then(crate::json::Json::as_u64)
+                .unwrap_or(0) as u32
+        };
+        let vendor = get("vendor");
+        let part = get("part");
+        if vendor.is_empty() || part.is_empty() {
+            return Err(format!("chips.json entry {i} needs vendor and part"));
+        }
+        out.push(Chip {
+            vendor: leak_str(vendor),
+            part: leak_str(part),
+            megabytes: num("megabytes"),
+            voltage: leak_str(get("voltage")),
+            package: leak_str(get("package")),
+            jedec: leak_str(normalize_jedec(&get("jedec"))),
+            sector_kb: num("sector_kb"),
+            page_bytes: num("page_bytes"),
+            programmer: leak_str(get("programmer")),
+            notes: leak_str(get("notes")),
+        });
+    }
+    Ok(out)
+}
+
+/// Load the optional user `chips.json` from the BCF config folder.
+/// Returns (entries, errors); a missing file is not an error.
+pub fn load_user_from_config() -> (Vec<Chip>, Vec<String>) {
+    let Some(dir) = crate::ui_kit::config_dir() else {
+        return (Vec::new(), Vec::new());
+    };
+    let path = dir.join("chips.json");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match parse_user_chips(&text) {
+            Ok(v) => (v, Vec::new()),
+            Err(e) => (Vec::new(), vec![format!("{}: {e}", path.display())]),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+        Err(e) => (Vec::new(), vec![format!("{}: {e}", path.display())]),
+    }
+}
+
+// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;

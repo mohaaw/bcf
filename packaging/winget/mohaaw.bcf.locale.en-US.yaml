@@ -1,0 +1,21 @@
+# winget manifest (default locale) — template for mohaaw.bcf
+PackageIdentifier: mohaaw.bcf
+PackageVersion: REPLACE_ME_VERSION
+PackageLocale: en-US
+Publisher: BCF Contributors
+PublisherUrl: https://github.com/mohaaw/bcf
+PublisherSupportUrl: https://github.com/mohaaw/bcf/issues
+PackageName: BCF — BIOS Creator and Fixer
+PackageUrl: https://github.com/mohaaw/bcf
+License: MIT
+LicenseUrl: https://github.com/mohaaw/bcf/blob/main/LICENSE
+ShortDescription: Free, open-source BIOS/UEFI firmware inspector, extractor, comparer and repair toolkit for Windows, macOS and Linux. Reads files only; never touches hardware.
+Description: |
+  BCF opens BIOS/UEFI firmware images and update packages, maps their
+  regions, lists UEFI volumes, compares dumps, builds stock firmware from
+  vendor packages without running them, and repairs common problems
+  (ME/TXE cleanup, NVRAM clearing, MAC/DMI edits) always writing a new
+  file. Includes a device/chip library and plain-language guides. Free
+  and MIT-licensed; no accounts, no licence keys, no tracking.
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

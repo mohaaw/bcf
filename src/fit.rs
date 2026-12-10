@@ -314,7 +314,7 @@ mod tests {
             .any(|p| p.contains("Boot Policy Manifest")));
     }
 
-    fn mk_entry(d: &mut Vec<u8>, fit_at: usize, idx: usize, et: u8, addr: u64) {
+    fn mk_entry(d: &mut [u8], fit_at: usize, idx: usize, et: u8, addr: u64) {
         let at = fit_at + idx * 16;
         d[at..at + 8].copy_from_slice(&addr.to_le_bytes());
         d[at + 14] = et;

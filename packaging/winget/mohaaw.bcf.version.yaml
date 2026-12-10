@@ -1,0 +1,9 @@
+# winget manifest (version file) — template for mohaaw.bcf
+# Replace every REPLACE_ME value from the release's SHA256SUMS.txt, then
+# submit with: wingetcreate submit packaging/winget/mohaaw.bcf.version.yaml
+# (see PACKAGING.md). PackageVersion must match the release tag without "v".
+PackageIdentifier: mohaaw.bcf
+PackageVersion: REPLACE_ME_VERSION
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0

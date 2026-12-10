@@ -1,0 +1,16 @@
+# winget manifest (installer file) — template for mohaaw.bcf
+# Use the per-user setup installer asset from the GitHub release.
+PackageIdentifier: mohaaw.bcf
+PackageVersion: REPLACE_ME_VERSION
+InstallerType: inno
+Scope: user
+PaletteFile:
+InstallerSwitches:
+  Silent: /VERYSILENT /NORESTART
+  SilentWithProgress: /SILENT
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/mohaaw/bcf/releases/download/vREPLACE_ME_VERSION/bcf-REPLACE_ME_VERSION-windows-x64-setup.exe
+    InstallerSha256: REPLACE_ME_SHA256_OF_SETUP_EXE
+ManifestType: installer
+ManifestVersion: 1.6.0

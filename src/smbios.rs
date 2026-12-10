@@ -380,7 +380,7 @@ pub fn parse(data: &[u8]) -> Option<SmbiosInfo> {
 mod tests {
     use super::*;
 
-    fn structure_at(d: &mut Vec<u8>, at: usize, stype: u8, fields: &[u8], strings: &[&str]) {
+    fn structure_at(d: &mut [u8], at: usize, stype: u8, fields: &[u8], strings: &[&str]) {
         d[at] = stype;
         d[at + 1] = fields.len() as u8;
         d[at + 2..at + 2 + fields.len() - 2].copy_from_slice(&fields[2..]);

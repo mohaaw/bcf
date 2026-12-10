@@ -1,6 +1,7 @@
 //! Built-in knowledge base: plain-language explanations of firmware topics,
 //! safe-practice guidance and a glossary. No network access, all offline.
 
+#[derive(Clone, Copy)]
 pub struct Article {
     pub title: &'static str,
     pub category: &'static str,
@@ -350,6 +351,40 @@ pub const ARTICLES: &[Article] = &[
             "Match donors by the full SKU+platform string, keep a verified backup of every chip, and treat protected-platform warnings as a stop sign for blind ME erasing.",
         ],
     },
+    Article {
+        title: "Your first hour with BCF, step by step",
+        category: "Basics",
+        summary: "Open a backup, read the In short verdict, then regions, then compare — in that order.",
+        body: &[
+            "Drag your verified chip backup onto the window (or press Ctrl+O). BCF reads a copy; the file on disk is never modified.",
+            "Start on Overview. The In short box tells you what the file looks like, whether it came from a protected machine, and whether the internal layout fits together. Read that before any other screen.",
+            "Next, the Regions screen shows each area of the chip (BIOS, ME, GbE, EC...). Click an area to see exactly where it starts and how big it is.",
+            "If you change anything, every tool writes a brand-new file. Open Compare, load your original backup as the second file, and check that only the bytes you meant to change differ.",
+            "Save a Markdown or HTML report from the report buttons. Only flash after the compare looks exactly right — and only with a programmer and a backup you trust.",
+        ],
+    },
+    Article {
+        title: "How to read the Overview warnings",
+        category: "Workflow",
+        summary: "Warnings are a checklist, not decoration: each one names what to verify before editing.",
+        body: &[
+            "A layout warning usually means a region ends outside the file or two regions overlap. That can be a truncated dump, a wrong-size file, or a capsule payload instead of a raw dump — the stock builder is the right tool for the last case.",
+            "A protected-platform warning (HP Sure Start, Boot Guard, BIOS Guard, signed firmware) means the machine may refuse edited images or restore the original by itself. Detection is not a puzzle to defeat: keep your backup and use only the machine maker's recovery routes.",
+            "The locks & protections report lists what it found in plain words — password variable names (never values), persistence or enrollment markers — plus the legitimate owner-recovery route for each.",
+            "If the In short box says the layout check passed and no protection was detected, you are in the normal case. Anything else deserves ten minutes of reading before ten seconds of editing.",
+        ],
+    },
+    Article {
+        title: "Choosing the right programmer and adapter",
+        category: "Hardware",
+        summary: "Match the voltage on the chip marking first; a 1.8 V chip on a 3.3 V programmer can be destroyed.",
+        body: &[
+            "Read the marking on the chip. Parts marked W25Q128JV-class run at 3.3 V; FW and WP suffix families (and many 2023+ thin laptops) run at 1.8 V and need a 1.8 V adapter between programmer and chip. The Devices and Chips screens list the expected voltage for common parts.",
+            "A SOIC-8 test clip works on most socketed or exposed chips without soldering. WSON-8 chips flush to the board need soldering or a dedicated clip frame — budget time for that instead of forcing a clip.",
+            "Cheap CH341A programmers are fine at the right voltage. Raspberry Pi GPIO adapters work too, but mind the pinout and level-shifting notes for your board.",
+            "Whatever you use: read twice, compare the two reads in this app, and only then touch anything. Most flashing disasters are bad reads, not bad tools.",
+        ],
+    },
 ];
 
 pub const GLOSSARY: &[Term] = &[
@@ -406,6 +441,8 @@ pub const GLOSSARY: &[Term] = &[
     Term { term: "CSME", meaning: "Intel Converged Security and Management Engine: the ME firmware family from generation 11 onward." },
     Term { term: "Sure Start", meaning: "HP's self-healing firmware protection: it watches BIOS (and newer ME) firmware and restores it when tampering is detected." },
     Term { term: "VSS", meaning: "The UEFI variable store inside the BIOS region: structured settings records with names and GUIDs (NVAR entries)." },
+    Term { term: "Donor image", meaning: "A working firmware image from a compatible machine, used as a source of regions or identity data for your own board." },
+    Term { term: "Stock firmware", meaning: "The unmodified firmware exactly as the machine maker ships it, recovered from a dump or an update package." },
 ];
 
 /// Whether an article matches a search query (empty matches everything).
@@ -428,6 +465,99 @@ pub fn search(query: &str) -> Vec<&'static Article> {
     ARTICLES.iter().filter(|a| matches(a, query)).collect()
 }
 
+// ---------------------------------------------------------------------------
+// User knowledge import (Sprint P4): plain .md files from the config
+// knowledge/ folder. Content is always inert plain text — never HTML
+// or script — mirroring the built-in articles' plain rendering.
+// ---------------------------------------------------------------------------
+
+fn leak_str(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// Parse one Markdown file: title is the first '# ' heading, else the
+/// file name stem; category is "Imported"; body keeps every line
+/// verbatim (including any markup-looking text, as inert text).
+pub fn parse_markdown_article(file_name: &str, text: &str) -> Article {
+    let stem = std::path::Path::new(file_name)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.to_string());
+    let mut title: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("# ") {
+            title = Some(rest.trim().to_string());
+            break;
+        }
+        if let Some(rest) = t.strip_prefix('#') {
+            if !rest.starts_with('#') {
+                title = Some(rest.trim().to_string());
+                break;
+            }
+        }
+    }
+    let mut summary = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        summary = t.chars().take(160).collect();
+        break;
+    }
+    let body_lines: Vec<&'static str> = text.lines().map(|l| leak_str(l.to_string())).collect();
+    Article {
+        title: leak_str(title.unwrap_or(stem)),
+        category: "Imported",
+        summary: leak_str(summary),
+        body: Box::leak(body_lines.into_boxed_slice()),
+    }
+}
+
+/// Load every .md file in `dir` (sorted by name). Returns the articles
+/// plus human-readable errors for files that could not be read.
+pub fn load_user_articles(dir: &std::path::Path) -> (Vec<Article>, Vec<String>) {
+    let mut articles = Vec::new();
+    let mut errors = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (articles, errors);
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "article.md".to_string());
+                articles.push(parse_markdown_article(&name, &text));
+            }
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+    (articles, errors)
+}
+
+pub fn articles_in_list<'a>(articles: &'a [Article], category: &str) -> Vec<&'a Article> {
+    articles.iter().filter(|a| a.category == category).collect()
+}
+
+pub fn search_in<'a>(articles: &'a [Article], query: &str) -> Vec<&'a Article> {
+    articles.iter().filter(|a| matches(a, query)).collect()
+}
+
+// ---------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
     use super::*;

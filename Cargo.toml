@@ -41,6 +41,14 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # no native-tls, no cookies/gzip/proxies, and no JSON feature (the tiny release
 # parser in updater.rs is hand-written so serde_json stays out of the tree).
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# Pure-Rust Ed25519 verification (RustCrypto/Dalek lineage), used only to
+# check the optional minisign signature over SHA256SUMS.txt in the update
+# manager (src/updater.rs). Verification only in release builds — signing
+# happens in CI with the standalone minisign tool (see docs/SIGNING.md).
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+# Pure-Rust BLAKE2b-512, the pre-hash minisign signs for its "ED" format
+# (RustCrypto crate). Offline only; used solely by the signature check.
+blake2 = { version = "0.10", default-features = false }
 
 [profile.release]
 opt-level = 2

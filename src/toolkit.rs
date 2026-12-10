@@ -142,7 +142,7 @@ fn fv_blob(data: &[u8], sig_at: usize) -> Option<Blob> {
     }
     let start = sig_at - 0x28;
     let len = rd_u64(data, start + 0x20)? as usize;
-    if len < 0x48 || start + len > data.len() {
+    if len < 0x48 || len > data.len().saturating_sub(start) {
         return None;
     }
     let header_len = rd_u16(data, start + 0x30)? as usize;
@@ -552,8 +552,9 @@ fn dell_pfs_blobs(data: &[u8]) -> Vec<Blob> {
 }
 
 // ---------------------------------------------------------------------------
-// Microsoft cabinet (MS-CAB) parsing: stored and MSZIP folders decode
-// offline; LZX/Quantum folders are reported honestly instead of failing.
+// Microsoft cabinet (MS-CAB) parsing: stored, MSZIP and LZX folders
+// decode offline (LZX via src/lzx.rs); Quantum folders are reported
+// honestly instead of failing.
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
@@ -699,10 +700,38 @@ pub fn unpack_cabinet_at(data: &[u8], at: usize) -> Result<Vec<CabinetFile>, Str
     for folder in &folders {
         let method = folder.comp & 0xF;
         if method == 3 {
-            return Err(
-                "LZX cabinet — needs a dedicated decoder. The files inside were not extracted."
-                    .to_string(),
-            );
+            // LZX folder: the CFDATA payloads concatenate into one LZX
+            // stream (src/lzx.rs, implemented from Microsoft's public LZX
+            // specification). The window exponent is bits 8..13 of the
+            // folder's typeCompress field.
+            let window_bits = ((folder.comp >> 8) & 0x1F) as u32;
+            let mut packed: Vec<u8> = Vec::new();
+            let mut total_uncomp: usize = 0;
+            let mut bp = folder.start;
+            for _ in 0..folder.blocks {
+                if bp + 8 > cab.len() {
+                    return Err("Cabinet data block is truncated.".to_string());
+                }
+                let cb_data = u16::from_le_bytes(cab[bp + 4..bp + 6].try_into().unwrap()) as usize;
+                let cb_uncomp =
+                    u16::from_le_bytes(cab[bp + 6..bp + 8].try_into().unwrap()) as usize;
+                let block_at = bp + 8;
+                if block_at + cb_data > cab.len() {
+                    return Err("Cabinet data block runs past the end of the file.".to_string());
+                }
+                total_uncomp = total_uncomp.saturating_add(cb_uncomp);
+                if total_uncomp > 512 * 1024 * 1024 {
+                    return Err(
+                        "Cabinet expands beyond 512 MiB; refusing to unpack it.".to_string()
+                    );
+                }
+                packed.extend_from_slice(&cab[block_at..block_at + cb_data]);
+                bp = block_at + cb_data;
+            }
+            let stream = crate::lzx::decode(&packed, window_bits, total_uncomp)
+                .map_err(|e| format!("LZX folder could not be decoded: {e}"))?;
+            streams.push(stream);
+            continue;
         }
         if method == 2 {
             return Err(
@@ -850,7 +879,7 @@ fn vendor_marker_blobs(data: &[u8], markers: &[&[u8]], kind: &str, blurb: &str) 
             )
         } else if !find_all(&data[start..end], b"MSCF").is_empty() {
             format!(
-                "{blurb} Container marker detected; no descriptor, firmware volume or capsule validated inside it, but a Microsoft cabinet was found in this span — unpack it from its cabinet candidate above (MSZIP/stored cabinets decode offline). The rest of the inner payload (other sub-format) is unsupported here. Nothing was executed."
+                "{blurb} Container marker detected; no descriptor, firmware volume or capsule validated inside it, but a Microsoft cabinet was found in this span — unpack it from its cabinet candidate above (stored/MSZIP/LZX cabinets decode offline). The rest of the inner payload (other sub-format) is unsupported here. Nothing was executed."
             )
         } else {
             format!(
@@ -1043,7 +1072,10 @@ pub fn find_blobs(data: &[u8]) -> Vec<Blob> {
             ),
             3 => (
                 "LZX cabinet".to_string(),
-                "LZX cabinet — needs a dedicated decoder. The files inside were not extracted.".to_string(),
+                format!(
+                    "{folders} folder(s), {files} file(s), LZX compression ({} byte window). Use the unpack button below to extract them. (Validated with synthetic LZX streams built for tests; no vendor cabinet was used.)",
+                    1usize << ((comp >> 8) & 0x1F)
+                ),
             ),
             2 => (
                 "Quantum cabinet".to_string(),
@@ -2627,7 +2659,7 @@ mod tests {
             d[0x30..0x34].copy_from_slice(&flmap0.to_le_bytes());
             // Region table at FRBA (0x40 -> 0x400). Region 0 descriptor
             // 0..0xFF pages, region 1 BIOS 0x100..0x1FF pages.
-            d[0x400..0x404].copy_from_slice(&(0u32 | (0xFFu32 << 16)).to_le_bytes());
+            d[0x400..0x404].copy_from_slice(&(0xFFu32 << 16).to_le_bytes());
             d[0x404..0x408].copy_from_slice(&(0x100u32 | (0x1FFu32 << 16)).to_le_bytes());
             d[0x100000..].fill(fill);
             d
@@ -2840,8 +2872,46 @@ mod tests {
         d
     }
 
+    /// Build a one-folder/one-file LZX cabinet whose single CFDATA block
+    /// carries the synthetic stream from `lzx::test_support`.
+    fn build_cabinet_lzx(file_name: &str, payload: &[u8]) -> Vec<u8> {
+        let stream = crate::lzx::test_support::encode_literals(payload, 15, None);
+        let coff_files = 0x24u32 + 8;
+        let mut d = Vec::new();
+        d.extend_from_slice(b"MSCF");
+        d.extend_from_slice(&[0u8; 4]);
+        let total = coff_files + 16 + file_name.len() as u32 + 1 + 8 + stream.len() as u32;
+        d.extend_from_slice(&total.to_le_bytes());
+        d.extend_from_slice(&[0u8; 4]);
+        d.extend_from_slice(&coff_files.to_le_bytes());
+        d.extend_from_slice(&[0u8; 4]);
+        d.push(3);
+        d.push(1);
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        let data_start = coff_files + 16 + file_name.len() as u32 + 1;
+        d.extend_from_slice(&data_start.to_le_bytes());
+        d.extend_from_slice(&1u16.to_le_bytes());
+        d.extend_from_slice(&0x0F03u16.to_le_bytes()); // LZX, 32 KiB window
+        d.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&0u16.to_le_bytes());
+        d.extend_from_slice(&[0u8; 6]);
+        d.extend_from_slice(file_name.as_bytes());
+        d.push(0);
+        assert_eq!(d.len(), data_start as usize);
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+        d.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+        d.extend_from_slice(&stream);
+        d
+    }
+
     #[test]
-    fn cabinet_mszip_round_trips_and_lzx_is_reported() {
+    fn cabinet_mszip_and_lzx_round_trip_and_quantum_is_reported() {
         let payload = vec![0x5Au8; 0x5000];
         let cab = build_cabinet(1, "87A1_0115.bin", &payload);
         let files = unpack_cabinet(&cab).expect("unpack mszip");
@@ -2851,11 +2921,18 @@ mod tests {
         let blobs = find_blobs(&cab);
         assert!(blobs.iter().any(|b| b.kind.contains("MSZIP cabinet")));
 
-        let lzx = build_cabinet(3, "x.bin", &[1, 2, 3]);
+        let lzx_payload: Vec<u8> = (0..3000u32).map(|i| (i * 53 % 256) as u8).collect();
+        let lzx = build_cabinet_lzx("x.bin", &lzx_payload);
         let blobs = find_blobs(&lzx);
         assert!(blobs.iter().any(|b| b.kind.contains("LZX cabinet")));
-        let err = unpack_cabinet(&lzx).unwrap_err();
-        assert!(err.contains("LZX"), "err: {err}");
+        let files = unpack_cabinet(&lzx).expect("unpack lzx");
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "x.bin");
+        assert_eq!(files[0].data, lzx_payload);
+
+        let quantum = build_cabinet(2, "q.bin", &[1, 2, 3]);
+        let err = unpack_cabinet(&quantum).unwrap_err();
+        assert!(err.contains("Quantum"), "err: {err}");
     }
 
     #[test]

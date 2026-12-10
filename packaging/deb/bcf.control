@@ -1,0 +1,15 @@
+# Debian .deb skeleton for BCF (template — see PACKAGING.md).
+# Build: place the release binary + desktop file + icon under
+#   bcf_ <version>_amd64/usr/... then: dpkg-deb --build bcf_<version>_amd64
+Package: bcf
+Version: REPLACE_ME_VERSION
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: BCF Contributors <noreply@github.com>
+Depends: libx11-6, libxcb1, libwayland-client0, libgl1, libegl1
+Homepage: https://github.com/mohaaw/bcf
+Description: BCF — BIOS Creator and Fixer (firmware toolkit)
+ Free, open-source BIOS/UEFI firmware inspector, extractor, comparer and
+ repair toolkit for Windows, macOS and Linux. Reads files only; never
+ touches hardware. Offline by default.

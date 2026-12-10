@@ -8,36 +8,41 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod apple;
-mod chips;
-mod cse;
-mod devices;
-mod edit;
-mod firmware;
-mod fit;
-mod knowledge;
-mod online;
-mod orom;
-mod pfat;
-mod protect;
-mod repair;
-mod report;
-mod smbios;
-mod toolkit;
-mod ui_kit;
-mod updater;
-mod vss;
+// All parsers and pure helpers live in the `bcf` library crate
+// (src/lib.rs); this binary is the GUI/CLI shell on top of it. The
+// `use` aliases below keep the historical `crate::<module>::` paths
+// working unchanged in this file.
+use bcf::{
+    chips, cse, devices, edit, firmware, i18n, knowledge, online, orom, pfat, protect, repair,
+    report, session, smbios, toolkit, ui_kit, updater, vss,
+};
+
+type Lang = i18n::Language;
 
 use std::path::{Path, PathBuf};
 
 use eframe::egui;
 use firmware::FirmwareImage;
-use ui_kit::{Appearance, Icon, Toast, ToastKind, ACCENT, ACCENT_DIM, BAD, GOOD, MUTED, WARN};
+use ui_kit::{Appearance, Icon, Toast, ToastKind, BAD, GOOD, MUTED, WARN};
 
 fn main() -> eframe::Result<()> {
+    // CLI mode (Sprint N1): any argument switches to the command line,
+    // parsed and executed before any GUI initialisation. No arguments
+    // opens the GUI exactly as before.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        std::process::exit(bcf::cli::main_from_args(&args));
+    }
+    // Restore the window size saved last run (Sprint O5), if sane.
+    let saved_workspace = ui_kit::load_workspace();
+    let (win_w, win_h) = if saved_workspace.window_w >= 860.0 && saved_workspace.window_h >= 580.0 {
+        (saved_workspace.window_w, saved_workspace.window_h)
+    } else {
+        (1180.0, 780.0)
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1180.0, 780.0])
+            .with_inner_size([win_w, win_h])
             .with_min_inner_size([860.0, 580.0])
             .with_title("BCF — BIOS Creator and Fixer"),
         ..Default::default()
@@ -54,13 +59,37 @@ fn main() -> eframe::Result<()> {
 // ---------------------------------------------------------------------------
 
 fn install_theme(ctx: &egui::Context, a: Appearance) {
+    // Register the vendored Arabic-capable font (OFL, assets/fonts/) as a
+    // fallback face so Arabic UI text renders shaped, never as tofu boxes.
+    {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "noto_naskh".to_string(),
+            std::sync::Arc::new(egui::FontData::from_owned(
+                include_bytes!("../assets/fonts/NotoNaskhArabic-Regular.ttf").to_vec(),
+            )),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .push("noto_naskh".to_string());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push("noto_naskh".to_string());
+        ctx.set_fonts(fonts);
+    }
+    // Custom accent (Appearance.accent_rgb) applies app-wide via ui_kit.
+    ui_kit::set_accent_override(a.accent_color());
     let mut style = (*ctx.style()).clone();
-    let mut v = if a.dark {
+    let mut v = if a.effective_dark() {
         egui::Visuals::dark()
     } else {
         egui::Visuals::light()
     };
-    if a.dark {
+    if a.effective_dark() {
         v.panel_fill = egui::Color32::from_rgb(0x12, 0x15, 0x1B);
         v.window_fill = egui::Color32::from_rgb(0x1A, 0x1E, 0x26);
         v.extreme_bg_color = egui::Color32::from_rgb(0x0D, 0x10, 0x15);
@@ -68,8 +97,8 @@ fn install_theme(ctx: &egui::Context, a: Appearance) {
         v.widgets.noninteractive.bg_fill = egui::Color32::from_rgb(0x1A, 0x1E, 0x26);
         v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0x24, 0x2A, 0x35);
         v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0x20, 0x25, 0x2E);
-        v.widgets.hovered.bg_fill = ACCENT_DIM;
-        v.widgets.active.bg_fill = ACCENT;
+        v.widgets.hovered.bg_fill = ui_kit::accent_dim();
+        v.widgets.active.bg_fill = ui_kit::accent();
         v.code_bg_color = egui::Color32::from_rgb(0x0F, 0x12, 0x17);
     } else {
         v.panel_fill = egui::Color32::from_rgb(0xF1, 0xF4, 0xF9);
@@ -80,12 +109,12 @@ fn install_theme(ctx: &egui::Context, a: Appearance) {
         v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xE3, 0xE9, 0xF2);
         v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0xEC, 0xF0, 0xF6);
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xD4, 0xE5, 0xFA);
-        v.widgets.active.bg_fill = ACCENT;
+        v.widgets.active.bg_fill = ui_kit::accent();
         v.code_bg_color = egui::Color32::from_rgb(0xE9, 0xEE, 0xF6);
         v.selection.bg_fill = egui::Color32::from_rgb(0xC9, 0xDF, 0xFB);
     }
-    v.selection.bg_fill = ACCENT_DIM;
-    v.hyperlink_color = ACCENT;
+    v.selection.bg_fill = ui_kit::accent_dim();
+    v.hyperlink_color = ui_kit::accent();
     v.widgets.noninteractive.corner_radius = 8.into();
     v.widgets.inactive.corner_radius = 8.into();
     v.widgets.hovered.corner_radius = 8.into();
@@ -93,9 +122,15 @@ fn install_theme(ctx: &egui::Context, a: Appearance) {
     v.widgets.open.corner_radius = 8.into();
     v.window_corner_radius = 12.into();
     style.visuals = v;
-    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
-    style.spacing.button_padding = egui::vec2(11.0, 6.0);
-    style.spacing.interact_size.y = 26.0;
+    if a.density == ui_kit::DENSITY_COMPACT {
+        style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.spacing.interact_size.y = 22.0;
+    } else {
+        style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+        style.spacing.button_padding = egui::vec2(11.0, 6.0);
+        style.spacing.interact_size.y = 26.0;
+    }
     style.animation_time = if a.motion { 0.18 } else { 0.0 };
     ctx.set_style(style);
     ctx.set_zoom_factor(a.scale);
@@ -164,6 +199,10 @@ impl Tab {
             Tab::Learn => "Learn",
             Tab::About => "About",
         }
+    }
+
+    fn from_label(label: &str) -> Option<Tab> {
+        Tab::ALL.iter().copied().find(|t| t.label() == label)
     }
 
     fn icon(self) -> Icon {
@@ -239,6 +278,26 @@ enum PickFor {
     VssImport,
     VssSidecar,
     DownloadDest,
+    SessionSave,
+    SessionLoad,
+    BatchDir,
+    BatchCsvSave,
+    DiagnosticsSave,
+    CompareThird,
+}
+
+impl PickFor {
+    /// Save-style picks type a file name; open-style picks return on click.
+    fn is_save(self) -> bool {
+        matches!(
+            self,
+            PickFor::SaveOutput
+                | PickFor::DownloadDest
+                | PickFor::SessionSave
+                | PickFor::BatchCsvSave
+                | PickFor::DiagnosticsSave
+        )
+    }
 }
 
 /// A command that can be run from the quick-jump palette.
@@ -253,6 +312,10 @@ enum Cmd {
     ToggleMotion,
     SaveReport,
     CompareFile,
+    SaveSession,
+    LoadSession,
+    Undo,
+    Redo,
 }
 
 #[derive(Default)]
@@ -376,6 +439,17 @@ struct App {
     // Interactive experience.
     appearance: Appearance,
     applied_appearance: Option<Appearance>,
+    accent_hex_input: String,
+    accent_hex_error: bool,
+    // Built-in reference data merged with the person's own optional files
+    // (devices.json / chips.json / knowledge/*.md in the config folder).
+    all_devices: Vec<devices::Device>,
+    all_chips: Vec<chips::Chip>,
+    user_articles: Vec<knowledge::Article>,
+    user_data_errors: Vec<String>,
+    user_device_count: usize,
+    user_chip_count: usize,
+    user_article_count: usize,
 
     // Update manager (see updater.rs). All network/disk work runs on a
     // background thread; results arrive here through the channel and are
@@ -434,6 +508,32 @@ struct App {
     recent: Vec<PathBuf>,
     chip_only_match: bool,
     device_only_match: bool,
+
+    // Workspace session, undo stack and batch tools (Sprint N).
+    notes: String,
+    edit_stack: session::EditStack,
+    compare_third_image: Option<FirmwareImage>,
+    compare_third_input: String,
+    batch_dir_input: String,
+    batch_out_input: String,
+    batch_kind_input: String,
+    batch_rows: Vec<session::BatchRow>,
+    batch_summary: String,
+    batch_running: bool,
+    batch_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    batch_rx: Option<std::sync::mpsc::Receiver<(Vec<session::BatchRow>, String)>>,
+    report_kind: ReportKindChoice,
+    workspace_state: ui_kit::WorkspaceState,
+    workspace_saved: ui_kit::WorkspaceState,
+    last_workspace_save: f64,
+}
+
+/// Which report flavour the save buttons produce (Sprint O2 picker).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ReportKindChoice {
+    #[default]
+    Markdown,
+    Html,
 }
 
 impl Default for App {
@@ -511,6 +611,15 @@ impl Default for App {
             status: vec!["Welcome to BCF. Drag a firmware file or a vendor update onto the window, or use Home to pick a job.".to_string()],
             appearance: Appearance::default(),
             applied_appearance: None,
+            accent_hex_input: String::new(),
+            accent_hex_error: false,
+            all_devices: devices::DEVICES.to_vec(),
+            all_chips: chips::CHIPS.to_vec(),
+            user_articles: Vec::new(),
+            user_data_errors: Vec::new(),
+            user_device_count: 0,
+            user_chip_count: 0,
+            user_article_count: 0,
             update_settings: updater::UpdateSettings::default(),
             update_tx: None,
             update_rx: None,
@@ -558,6 +667,22 @@ impl Default for App {
             recent: Vec::new(),
             chip_only_match: false,
             device_only_match: false,
+            notes: String::new(),
+            edit_stack: session::EditStack::new(),
+            compare_third_image: None,
+            compare_third_input: String::new(),
+            batch_dir_input: String::new(),
+            batch_out_input: String::new(),
+            batch_kind_input: "BIOS".to_string(),
+            batch_rows: Vec::new(),
+            batch_summary: String::new(),
+            batch_running: false,
+            batch_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            batch_rx: None,
+            report_kind: ReportKindChoice::Markdown,
+            workspace_state: ui_kit::WorkspaceState::default(),
+            workspace_saved: ui_kit::WorkspaceState::default(),
+            last_workspace_save: 0.0,
         }
     }
 }
@@ -575,6 +700,22 @@ impl App {
         // calls — structurally, not just visually.
         let due = online_settings.enabled()
             && updater::should_auto_check(&update_settings, updater::unix_now());
+        let workspace_state = ui_kit::load_workspace();
+        let initial_tab = Tab::from_label(&workspace_state.last_tab).unwrap_or(Tab::Home);
+        // Your-own reference data (config folder): merged over the built-ins.
+        let (user_devices_raw, mut user_data_errors) = devices::load_user_from_config();
+        let (user_chips_raw, chip_errors) = chips::load_user_from_config();
+        user_data_errors.extend(chip_errors);
+        let (user_articles, article_errors) = match ui_kit::config_dir() {
+            Some(dir) => knowledge::load_user_articles(&dir.join("knowledge")),
+            None => (Vec::new(), Vec::new()),
+        };
+        user_data_errors.extend(article_errors);
+        let user_device_count = user_devices_raw.len();
+        let user_chip_count = user_chips_raw.len();
+        let user_article_count = user_articles.len();
+        let all_devices = devices::merge_user_devices(devices::DEVICES, &user_devices_raw);
+        let all_chips = chips::merge_user_chips(chips::CHIPS, &user_chips_raw);
         let mut app = App {
             appearance,
             applied_appearance: Some(appearance),
@@ -582,6 +723,17 @@ impl App {
             online_settings,
             cse_db,
             cse_db_path,
+            all_devices,
+            all_chips,
+            user_articles,
+            user_data_errors,
+            user_device_count,
+            user_chip_count,
+            user_article_count,
+            tab: initial_tab,
+            recent: workspace_state.recent_files.clone(),
+            workspace_saved: workspace_state.clone(),
+            workspace_state,
             ..Self::default()
         };
         // Notify-only startup check, at most once per 24h, on a background
@@ -1014,6 +1166,9 @@ impl App {
         self.selected_region = None;
         self.selected_block = None;
         self.compare_image = None;
+        self.compare_third_image = None;
+        self.compare_third_input.clear();
+        self.edit_stack.clear();
         self.diff = None;
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
@@ -1071,18 +1226,32 @@ impl App {
 
     fn open_compare(&mut self, path: &Path) {
         match std::fs::read(path) {
-            Ok(bytes) => {
-                let img = firmware::analyze(path, bytes);
-                if let Some(base) = &self.image {
-                    self.diff = Some(firmware::compare(&base.data, &img.data));
-                }
-                self.compare_image = Some(img);
-                self.selected_block = None;
-                self.hovered_block = None;
-                self.log(format!("Loaded comparison file {}.", path.display()));
-            }
+            Ok(bytes) => self.open_compare_bytes(path, bytes),
             Err(e) => self.log(format!("Could not read {}: {e}", path.display())),
         }
+    }
+
+    fn open_compare_bytes(&mut self, path: &Path, bytes: Vec<u8>) {
+        let img = firmware::analyze(path, bytes);
+        if let Some(base) = &self.image {
+            self.diff = Some(firmware::compare(&base.data, &img.data));
+        }
+        self.compare_image = Some(img);
+        self.selected_block = None;
+        self.hovered_block = None;
+        self.log(format!("Loaded comparison file {}.", path.display()));
+    }
+
+    fn open_compare_third(&mut self, path: &Path) {
+        match std::fs::read(path) {
+            Ok(bytes) => self.open_compare_third_bytes(path, bytes),
+            Err(e) => self.log(format!("Could not read {}: {e}", path.display())),
+        }
+    }
+
+    fn open_compare_third_bytes(&mut self, path: &Path, bytes: Vec<u8>) {
+        self.compare_third_image = Some(firmware::analyze(path, bytes));
+        self.log(format!("Loaded third comparison file {}.", path.display()));
     }
 
     /// Load the source dump for a DMI transplant and pair its identity
@@ -1149,6 +1318,7 @@ impl App {
     /// file), re-analyse it, and record the outcome like other edits so
     /// it can be saved as a new file and appears in the activity log.
     fn apply_hex_now(&mut self, edits: Vec<edit::ByteEdit>) {
+        self.push_undo("Hex byte edits");
         let out = match &self.image {
             Some(img) => edit::apply_hex_bytes(img, &edits),
             None => return,
@@ -1224,6 +1394,12 @@ impl App {
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default()
+        } else if for_ == PickFor::SessionSave {
+            "bcf-session.json".to_string()
+        } else if for_ == PickFor::BatchCsvSave {
+            "bcf-batch.csv".to_string()
+        } else if for_ == PickFor::DiagnosticsSave {
+            "bcf-diagnostics.txt".to_string()
         } else {
             String::new()
         };
@@ -1279,6 +1455,343 @@ impl App {
                 self.download_dest_input = path.display().to_string();
                 self.tab = Tab::Downloads;
             }
+            PickFor::SessionSave => {
+                let session = session::Session::capture(
+                    self.image.as_ref(),
+                    self.compare_image.as_ref(),
+                    self.compare_third_image.as_ref(),
+                    self.tab.label(),
+                    &self.notes.clone(),
+                );
+                let text = session.to_json();
+                match std::fs::write(&path, text) {
+                    Ok(()) => self.log(format!(
+                        "Saved workspace session to {} (file paths and hashes only — no firmware bytes).",
+                        path.display()
+                    )),
+                    Err(e) => self.log(format!("Could not save the session: {e}")),
+                }
+            }
+            PickFor::SessionLoad => match std::fs::read_to_string(&path) {
+                Ok(text) => match session::Session::from_json(&text) {
+                    Ok(loaded) => self.apply_session(loaded),
+                    Err(e) => self.log(format!("Could not load that session: {e}")),
+                },
+                Err(e) => self.log(format!("Could not read {}: {e}", path.display())),
+            },
+            PickFor::BatchDir => {
+                if let Some(parent) = path.parent() {
+                    self.batch_dir_input = parent.display().to_string();
+                }
+                self.tab = Tab::Tools;
+            }
+            PickFor::BatchCsvSave => {
+                let csv = session::batch_csv(&self.batch_rows);
+                match std::fs::write(&path, csv) {
+                    Ok(()) => self.log(format!(
+                        "Saved batch table ({} rows) to {}.",
+                        self.batch_rows.len(),
+                        path.display()
+                    )),
+                    Err(e) => self.log(format!("Could not save the CSV: {e}")),
+                }
+            }
+            PickFor::DiagnosticsSave => {
+                let text = self.diagnostics_bundle();
+                match std::fs::write(&path, text) {
+                    Ok(()) => self.log(format!("Saved diagnostics bundle to {}.", path.display())),
+                    Err(e) => self.log(format!("Could not save diagnostics: {e}")),
+                }
+            }
+            PickFor::CompareThird => {
+                self.compare_third_input = path.display().to_string();
+                self.open_compare_third(&path);
+            }
+        }
+    }
+
+    /// Apply a loaded workspace session: open the referenced files,
+    /// restore notes and the active tab, and warn about changed files.
+    fn apply_session(&mut self, loaded: session::Session) {
+        for warning in loaded.verify_files() {
+            self.log(warning);
+        }
+        self.notes = loaded.notes.clone();
+        if let Some(entry) = &loaded.image {
+            if let Some(bytes) = session::Session::read_entry(entry) {
+                self.open_bytes(Path::new(&entry.path), bytes);
+            }
+        }
+        if let Some(entry) = &loaded.compare {
+            if let Some(bytes) = session::Session::read_entry(entry) {
+                self.open_compare_bytes(Path::new(&entry.path), bytes);
+            }
+        }
+        if let Some(entry) = &loaded.compare_third {
+            if let Some(bytes) = session::Session::read_entry(entry) {
+                self.open_compare_third_bytes(Path::new(&entry.path), bytes);
+            }
+        }
+        if let Some(tab) = Tab::ALL.iter().find(|t| t.label() == loaded.active_tab) {
+            if !tab.needs_image() || self.image.is_some() {
+                self.tab = *tab;
+            }
+        }
+        self.edit_stack.clear();
+        self.log(
+            "Workspace session loaded. Files were re-checked against their saved hashes above."
+                .to_string(),
+        );
+    }
+
+    fn current_report_kind(&self) -> report::ReportKind {
+        match self.report_kind {
+            ReportKindChoice::Markdown => report::ReportKind::Markdown,
+            ReportKindChoice::Html => report::ReportKind::Html,
+        }
+    }
+
+    /// Small Markdown/HTML picker shown next to report save buttons.
+    fn ui_report_kind_picker(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Format:");
+            if ui
+                .add(egui::Button::selectable(
+                    self.report_kind == ReportKindChoice::Markdown,
+                    "Markdown",
+                ))
+                .clicked()
+            {
+                self.report_kind = ReportKindChoice::Markdown;
+            }
+            if ui
+                .add(egui::Button::selectable(
+                    self.report_kind == ReportKindChoice::Html,
+                    "HTML",
+                ))
+                .on_hover_text("Self-contained HTML page (print to PDF from your browser)")
+                .clicked()
+            {
+                self.report_kind = ReportKindChoice::Html;
+            }
+        });
+    }
+
+    /// Snapshot the current image before a mutating operation (undo).
+    fn push_undo(&mut self, label: &str) {
+        if let Some(img) = &self.image {
+            self.edit_stack
+                .push(label.to_string(), img.path.clone(), img.data.clone());
+        }
+    }
+
+    fn current_snapshot(&self, label: &str) -> Option<session::Snapshot> {
+        self.image.as_ref().map(|img| session::Snapshot {
+            label: label.to_string(),
+            path: img.path.clone(),
+            data: img.data.clone(),
+        })
+    }
+
+    /// Restore an in-memory image state (shared by undo/redo), dropping
+    /// derived caches that described the old bytes.
+    fn restore_image_state(&mut self, snap: session::Snapshot) {
+        self.image = Some(firmware::analyze(&snap.path, snap.data));
+        self.me_info = None;
+        self.ec_splits.clear();
+        self.ec_hints.clear();
+        self.ec_v2.clear();
+        self.nvram.clear();
+        self.vss_entries.clear();
+        self.vss_stores.clear();
+        self.smbios_info = None;
+        self.identity.clear();
+        self.transplant_target_fields.clear();
+        self.transplant_rows.clear();
+        self.cse_manifest_full = None;
+        self.companions.clear();
+        self.oroms.clear();
+        self.hex_applied.clear();
+        self.last_repair = None;
+        self.refresh_derived();
+    }
+
+    fn do_undo(&mut self) {
+        let Some(current) = self.current_snapshot("redo point") else {
+            return;
+        };
+        match self.edit_stack.undo(current) {
+            Some(prev) => {
+                let label = prev.label.clone();
+                self.restore_image_state(prev);
+                self.toast(format!("Undid: {label}"));
+                self.log(format!("Undo: restored the image from before '{label}'."));
+            }
+            None => self.toast("Nothing to undo yet."),
+        }
+    }
+
+    fn do_redo(&mut self) {
+        let Some(current) = self.current_snapshot("undo point") else {
+            return;
+        };
+        match self.edit_stack.redo(current) {
+            Some(next) => {
+                let label = next.label.clone();
+                self.restore_image_state(next);
+                self.toast(format!("Redid: {label}"));
+                self.log(format!("Redo: returned to '{label}'."));
+            }
+            None => self.toast("Nothing to redo."),
+        }
+    }
+
+    /// Diagnostics bundle (Sprint O4): versions, settings snapshot,
+    /// feature states and recent activity — never dump bytes, secrets,
+    /// key material, or directory parts of file paths.
+    fn diagnostics_bundle(&self) -> String {
+        let mut s = String::new();
+        s.push_str("BCF diagnostics bundle\n======================\n");
+        s.push_str(&format!("BCF version: {}\n", env!("CARGO_PKG_VERSION")));
+        s.push_str(&format!(
+            "OS / arch: {} / {}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        s.push_str(&format!(
+            "Theme: {} · motion: {} · scale: {:.2}\n",
+            if self.appearance.dark {
+                "dark"
+            } else {
+                "light"
+            },
+            if self.appearance.motion { "on" } else { "off" },
+            self.appearance.scale
+        ));
+        s.push_str(&format!(
+            "Updates: check_on_startup={} auto_update={} online_features={}\n",
+            self.update_settings.check_on_startup,
+            self.update_settings.auto_update,
+            self.online_settings.enabled()
+        ));
+        s.push_str(&format!(
+            "Checksum signing: {}\n",
+            if updater::signing_configured() {
+                "configured (minisign)"
+            } else {
+                "not configured (SHA-256 match only)"
+            }
+        ));
+        s.push_str(&format!(
+            "Image open: {}\n",
+            self.image
+                .as_ref()
+                .map(|i| i.display_name())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        s.push_str(&format!(
+            "Undo depth: {} · redo depth: {}\n",
+            self.edit_stack.depth().0,
+            self.edit_stack.depth().1
+        ));
+        s.push_str("\n--- Appearance settings file ---\n");
+        s.push_str(&ui_kit::format_appearance(&self.appearance));
+        s.push_str("\n--- Update settings file ---\n");
+        let mut update_snapshot = self.update_settings.clone();
+        update_snapshot.dismissed = String::new();
+        s.push_str(&updater::format_update_settings(&update_snapshot));
+        s.push_str("\n--- Recent activity (last 200 lines, file names only) ---\n");
+        let start = self.status.len().saturating_sub(200);
+        for line in &self.status[start..] {
+            // Basenames only: never leak a directory part of a path.
+            let cleaned: Vec<String> = line
+                .split_whitespace()
+                .map(|word| {
+                    let trimmed = word.trim_matches(|c| matches!(c, '(' | ')' | ',' | ':'));
+                    if trimmed.contains('/') || trimmed.contains('\\') {
+                        trimmed
+                            .rsplit(['/', '\\'])
+                            .find(|seg| !seg.is_empty())
+                            .unwrap_or(trimmed)
+                            .to_string()
+                    } else {
+                        word.to_string()
+                    }
+                })
+                .collect();
+            s.push_str(&cleaned.join(" "));
+            s.push('\n');
+        }
+        s
+    }
+
+    /// Start a batch job on a background thread (analyze folder,
+    /// compare-vs-reference, or region/blob extraction summary).
+    fn start_batch(&mut self, kind: &'static str) {
+        let dir = PathBuf::from(self.batch_dir_input.trim());
+        if self.batch_dir_input.trim().is_empty() || !dir.is_dir() {
+            self.toast("Choose a folder first (Browse… picks the folder of a file inside it).");
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = self.batch_cancel.clone();
+        cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+        let reference: Option<Vec<u8>> = if kind == "compare" {
+            self.image.as_ref().map(|i| i.data.clone())
+        } else {
+            None
+        };
+        let extract_region = self.batch_kind_input.trim().to_string();
+        let out_dir = PathBuf::from(self.batch_out_input.trim());
+        std::thread::spawn(move || {
+            let (rows, summary) = match kind {
+                "compare" => {
+                    let rows = session::analyze_folder(&dir, reference.as_deref(), &cancel);
+                    let total = rows.len();
+                    let changed = rows
+                        .iter()
+                        .filter(|r| r.changed_vs_reference.unwrap_or(0) > 0)
+                        .count();
+                    (
+                        rows,
+                        format!("Compared {total} file(s) with the open image; {changed} differ."),
+                    )
+                }
+                "extract" => {
+                    let (written, skipped) =
+                        session::batch_extract(&dir, &out_dir, &extract_region, &cancel);
+                    let summary = format!(
+                        "Extracted '{}' from {} file(s) into {} ({} skipped).",
+                        extract_region,
+                        written.len(),
+                        out_dir.display(),
+                        skipped.len()
+                    );
+                    (Vec::new(), summary)
+                }
+                _ => {
+                    let rows = session::analyze_folder(&dir, None, &cancel);
+                    let summary = format!("Analysed {} file(s).", rows.len());
+                    (rows, summary)
+                }
+            };
+            let _ = tx.send((rows, summary));
+        });
+        self.batch_rx = Some(rx);
+        self.batch_running = true;
+        self.batch_summary = "Working…".to_string();
+    }
+
+    fn poll_batch(&mut self) {
+        let Some(rx) = &self.batch_rx else { return };
+        if let Ok((rows, summary)) = rx.try_recv() {
+            if !rows.is_empty() {
+                self.batch_rows = rows;
+            }
+            self.batch_summary = summary;
+            self.batch_running = false;
+            self.batch_rx = None;
+            self.log(self.batch_summary.clone());
         }
     }
 
@@ -1302,6 +1815,12 @@ impl App {
             PickFor::VssImport => "Choose an exported settings store",
             PickFor::VssSidecar => "Choose the store sidecar text file",
             PickFor::DownloadDest => "Choose where the download is saved",
+            PickFor::SessionSave => "Save the workspace session",
+            PickFor::SessionLoad => "Load a workspace session",
+            PickFor::BatchDir => "Pick any file inside the batch folder",
+            PickFor::BatchCsvSave => "Save the batch table as CSV",
+            PickFor::DiagnosticsSave => "Save the diagnostics bundle",
+            PickFor::CompareThird => "Open the third comparison file",
         };
 
         let mut choose_with_enter = false;
@@ -1344,7 +1863,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(format!("Looking in {}", p.dir.display()))
                         .size(11.0)
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.horizontal(|ui| {
                     ui.label("Filter:");
@@ -1411,8 +1930,7 @@ impl App {
                                 .clicked()
                             {
                                 p.name = name.clone();
-                                if p.for_ != PickFor::SaveOutput && p.for_ != PickFor::DownloadDest
-                                {
+                                if !p.for_.is_save() {
                                     chosen = Some(path.clone());
                                 }
                             }
@@ -1438,8 +1956,7 @@ impl App {
                     if name_resp.lost_focus() && enter && !p.name.trim().is_empty() {
                         choose_with_enter = true;
                     }
-                    let action = if p.for_ == PickFor::SaveOutput || p.for_ == PickFor::DownloadDest
-                    {
+                    let action = if p.for_.is_save() {
                         "Save here"
                     } else {
                         "Choose"
@@ -1518,8 +2035,27 @@ impl eframe::App for App {
             self.applied_appearance = Some(self.appearance);
         }
 
+        // Persist light workspace state (last tab, recent files, window
+        // size, key binds) at most once a second and only when changed.
+        self.workspace_state.last_tab = self.tab.label().to_string();
+        self.workspace_state.recent_files = self.recent.clone();
+        if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
+            self.workspace_state.window_w = rect.width();
+            self.workspace_state.window_h = rect.height();
+        }
+        if self.workspace_state != self.workspace_saved && self.now - self.last_workspace_save > 1.0
+        {
+            ui_kit::save_workspace(&self.workspace_state);
+            self.workspace_saved = self.workspace_state.clone();
+            self.last_workspace_save = self.now;
+        }
+
         self.poll_update_events(ctx);
         self.poll_download_events(ctx);
+        self.poll_batch();
+        if self.batch_running {
+            ctx.request_repaint();
+        }
         self.poll_watcher();
         self.check_pending_restart();
 
@@ -1581,6 +2117,27 @@ impl App {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Undo/redo first: Shift+Ctrl+Z must win over plain Ctrl+Z.
+        let (redo, undo) = ctx.input_mut(|i| {
+            let redo = i.consume_key(
+                egui::Modifiers {
+                    command: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                egui::Key::Z,
+            );
+            let undo = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z);
+            (redo, undo)
+        });
+        if redo {
+            self.do_redo();
+            return;
+        }
+        if undo {
+            self.do_undo();
+            return;
+        }
         let (palette, open, comma, esc, digits) = ctx.input_mut(|i| {
             let palette = i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)
                 || i.consume_key(egui::Modifiers::COMMAND, egui::Key::P);
@@ -1635,6 +2192,15 @@ impl App {
         }
     }
 
+    fn lang(&self) -> Lang {
+        i18n::Language::from_code(self.appearance.lang)
+    }
+
+    fn tab_text(&self, tab: Tab) -> &'static str {
+        let idx = Tab::ALL.iter().position(|t| *t == tab).unwrap_or(15);
+        i18n::tab_label(self.lang(), idx)
+    }
+
     fn ui_top_bar(&mut self, ctx: &egui::Context) {
         let panel = ctx.style().visuals.panel_fill;
         let open_info = self
@@ -1653,42 +2219,72 @@ impl App {
                     ui.add_space(3.0);
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new("BIOS Creator and Fixer")
+                            egui::RichText::new(i18n::t(self.lang(), "top.title"))
                                 .size(17.0)
                                 .strong(),
                         );
                         ui.label(
-                            egui::RichText::new("Open-source · free · Windows · macOS · Linux")
+                            egui::RichText::new(i18n::t(self.lang(), "top.subtitle"))
                                 .size(10.5)
                                 .color(ui_kit::MUTED),
                         );
                     });
                     ui.add_space(12.0);
                     egui::Frame::new()
-                        .fill(ACCENT.gamma_multiply(0.13))
+                        .fill(ui_kit::accent().gamma_multiply(0.13))
                         .corner_radius(10)
                         .inner_margin(egui::Margin::symmetric(9, 4))
                         .show(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(self.tab.label())
+                                egui::RichText::new(self.tab_text(self.tab))
                                     .size(11.0)
-                                    .color(ACCENT)
+                                    .color(ui_kit::accent())
                                     .strong(),
                             );
                         });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let undo_label = self
+                            .edit_stack
+                            .undo_label()
+                            .map(|l| format!("Undo: {l}"))
+                            .unwrap_or_else(|| "Undo".to_string());
+                        let redo_label = self
+                            .edit_stack
+                            .redo_label()
+                            .map(|l| format!("Redo: {l}"))
+                            .unwrap_or_else(|| "Redo".to_string());
                         if ui
-                            .add(egui::Button::new("Settings"))
+                            .add_enabled(
+                                self.edit_stack.can_redo(),
+                                egui::Button::new(i18n::t(self.lang(), "top.redo")),
+                            )
+                            .on_hover_text(format!("{redo_label} (Ctrl+Shift+Z)"))
+                            .clicked()
+                        {
+                            self.do_redo();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.edit_stack.can_undo(),
+                                egui::Button::new(i18n::t(self.lang(), "top.undo")),
+                            )
+                            .on_hover_text(format!("{undo_label} (Ctrl+Z)"))
+                            .clicked()
+                        {
+                            self.do_undo();
+                        }
+                        if ui
+                            .add(egui::Button::new(i18n::t(self.lang(), "top.settings")))
                             .on_hover_text("Theme, text size and animations (Ctrl+,)")
                             .clicked()
                         {
                             self.settings_open = true;
                         }
                         let theme_label = if self.appearance.dark {
-                            "Light mode"
+                            i18n::t(self.lang(), "top.light_mode")
                         } else {
-                            "Dark mode"
+                            i18n::t(self.lang(), "top.dark_mode")
                         };
                         if ui
                             .add(egui::Button::new(theme_label))
@@ -1699,8 +2295,11 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new(egui::RichText::new("Search or jump").size(12.0))
-                                    .shortcut_text("Ctrl K"),
+                                egui::Button::new(
+                                    egui::RichText::new(i18n::t(self.lang(), "top.search"))
+                                        .size(12.0),
+                                )
+                                .shortcut_text("Ctrl K"),
                             )
                             .on_hover_text("Find any screen or action without hunting menus")
                             .clicked()
@@ -1718,7 +2317,7 @@ impl App {
                             ui.separator();
                         } else {
                             ui.label(
-                                egui::RichText::new("No image open")
+                                egui::RichText::new(i18n::t(self.lang(), "top.no_image"))
                                     .size(11.0)
                                     .color(ui_kit::MUTED),
                             );
@@ -1753,7 +2352,7 @@ impl App {
         egui::TopBottomPanel::top("update_banner")
             .frame(
                 egui::Frame::new()
-                    .fill(ACCENT.gamma_multiply(0.14))
+                    .fill(ui_kit::accent().gamma_multiply(0.14))
                     .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
@@ -1838,8 +2437,9 @@ impl App {
             ),
             ("Reference", &[Tab::Devices, Tab::Learn, Tab::About]),
         ];
+        let collapsed = self.appearance.sidebar_collapsed;
         egui::SidePanel::left("nav")
-            .exact_width(176.0)
+            .exact_width(if collapsed { 58.0 } else { 176.0 })
             .frame(
                 egui::Frame::new()
                     .fill(panel)
@@ -1848,13 +2448,22 @@ impl App {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 for (title, tabs) in groups {
+                    let title_text = match title {
+                        "Start" => i18n::t(self.lang(), "nav.start"),
+                        "Understand" => i18n::t(self.lang(), "nav.understand"),
+                        "Build & repair" => i18n::t(self.lang(), "nav.build"),
+                        "Reference" => i18n::t(self.lang(), "nav.reference"),
+                        other => other,
+                    };
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(title.to_uppercase())
-                            .size(9.0)
-                            .color(ui_kit::MUTED)
-                            .strong(),
-                    );
+                    if !collapsed {
+                        ui.label(
+                            egui::RichText::new(title_text.to_uppercase())
+                                .size(9.0)
+                                .color(ui_kit::MUTED)
+                                .strong(),
+                        );
+                    }
                     for tab in tabs {
                         let badge = match tab {
                             Tab::Regions => regions.clone(),
@@ -1866,7 +2475,7 @@ impl App {
                         let resp = ui_kit::nav_item(
                             ui,
                             tab.icon(),
-                            tab.label(),
+                            if collapsed { "" } else { self.tab_text(*tab) },
                             badge.as_deref(),
                             self.tab == *tab,
                             enabled,
@@ -1879,15 +2488,20 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "v{} · MIT licence",
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .size(9.5)
-                        .color(ui_kit::MUTED),
-                    );
-                    if ui.add(egui::Button::new("Show me a tip").small()).clicked() {
+                    if !collapsed {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "v{} · MIT licence",
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(9.5)
+                            .color(ui_kit::MUTED),
+                        );
+                    }
+                    if ui
+                        .add(egui::Button::new(i18n::t(self.lang(), "nav.tip")).small())
+                        .clicked()
+                    {
                         self.tab = Tab::Home;
                         self.tip_index = self.tip_index.wrapping_add(1);
                     }
@@ -2018,13 +2632,43 @@ impl App {
         let update_before = self.update_settings.clone();
         let online_before = self.online_settings.clone();
         let mut want_update_check = false;
-        egui::Window::new("Settings")
+        egui::Window::new(i18n::t(self.lang(), "settings.title"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(430.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(i18n::t(self.lang(), "settings.language")).strong(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::selectable(
+                                self.appearance.lang == ui_kit::LANG_EN,
+                                "English",
+                            )
+                            .min_size(egui::vec2(130.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.appearance.lang = ui_kit::LANG_EN;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::selectable(
+                                self.appearance.lang == ui_kit::LANG_AR,
+                                "العربية",
+                            )
+                            .min_size(egui::vec2(130.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        self.appearance.lang = ui_kit::LANG_AR;
+                    }
+                });
+                ui.add_space(10.0);
                 ui.label(egui::RichText::new("Theme").strong());
                 ui.horizontal(|ui| {
                     if ui
@@ -2047,10 +2691,8 @@ impl App {
                     }
                 });
                 ui.add_space(10.0);
-                ui.checkbox(
-                    &mut self.appearance.motion,
-                    "Animations and transitions",
-                );
+                let animations_label = i18n::t(self.lang(), "settings.animations");
+                ui.checkbox(&mut self.appearance.motion, animations_label);
                 ui.label(
                     egui::RichText::new(
                         "Turn this off if moving parts are distracting; the app stays just as capable.",
@@ -2059,7 +2701,91 @@ impl App {
                     .color(ui_kit::MUTED),
                 );
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new("Text and control size").strong());
+                ui.label(
+                    egui::RichText::new(i18n::t(self.lang(), "settings.accent")).strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for (label, rgb) in [
+                        (i18n::t(self.lang(), "settings.accent_default"), 0u32),
+                        ("Blue", 0x2563EB),
+                        ("Teal", 0x0F766E),
+                        ("Violet", 0x7C3AED),
+                        ("Amber", 0xB45309),
+                        ("Green", 0x15803D),
+                    ] {
+                        if ui
+                            .add(
+                                egui::Button::selectable(
+                                    self.appearance.accent_rgb == rgb,
+                                    label,
+                                )
+                                .min_size(egui::vec2(0.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.appearance.accent_rgb = rgb;
+                            self.accent_hex_error = false;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(i18n::t(self.lang(), "settings.accent_custom"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.accent_hex_input)
+                            .desired_width(110.0)
+                            .hint_text("#RRGGBB"),
+                    );
+                    if ui.button(i18n::t(self.lang(), "settings.accent_apply")).clicked() {
+                        match ui_kit::parse_accent_hex(&self.accent_hex_input) {
+                            Some(rgb) => {
+                                self.appearance.accent_rgb = rgb;
+                                self.accent_hex_error = false;
+                            }
+                            None => self.accent_hex_error = true,
+                        }
+                    }
+                });
+                if self.accent_hex_error {
+                    ui.label(
+                        egui::RichText::new("That is not a #RRGGBB colour (for example #2563EB).")
+                            .size(10.5)
+                            .color(BAD),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(i18n::t(self.lang(), "settings.density")).strong(),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::selectable(
+                                self.appearance.density == ui_kit::DENSITY_COMFORTABLE,
+                                i18n::t(self.lang(), "settings.density_comfortable"),
+                            )
+                            .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.appearance.density = ui_kit::DENSITY_COMFORTABLE;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::selectable(
+                                self.appearance.density == ui_kit::DENSITY_COMPACT,
+                                i18n::t(self.lang(), "settings.density_compact"),
+                            )
+                            .min_size(egui::vec2(0.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.appearance.density = ui_kit::DENSITY_COMPACT;
+                    }
+                });
+                let sidebar_label = i18n::t(self.lang(), "settings.sidebar");
+                ui.checkbox(&mut self.appearance.sidebar_collapsed, sidebar_label);
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new(i18n::t(self.lang(), "settings.text_size")).strong());
                 ui.horizontal(|ui| {
                     for (label, value) in [
                         ("Small", 0.9_f32),
@@ -2078,7 +2804,7 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Updates").strong());
+                ui.label(egui::RichText::new(i18n::t(self.lang(), "settings.updates")).strong());
                 ui.checkbox(
                     &mut self.update_settings.check_on_startup,
                     "Check for updates on startup",
@@ -2099,6 +2825,18 @@ impl App {
                         .size(10.5)
                         .color(ui_kit::MUTED),
                 );
+                ui.label(
+                    egui::RichText::new(updater::signing_status_note())
+                        .size(10.5)
+                        .color(ui_kit::MUTED),
+                );
+                if ui
+                    .button("Save diagnostics bundle…")
+                    .on_hover_text("Versions, settings and recent activity (file names only — no firmware bytes, keys or paths)")
+                    .clicked()
+                {
+                    self.open_picker(PickFor::DiagnosticsSave);
+                }
                 ui.horizontal(|ui| {
                     let label = if self.update_checking {
                         "Checking for updates…"
@@ -2180,6 +2918,34 @@ impl App {
                     };
                     egui::RichText::new(text).size(10.5).color(ui_kit::MUTED)
                 });
+                ui.label(
+                    egui::RichText::new(i18n::t(self.lang(), "settings.user_data")).strong(),
+                );
+                {
+                    let total_user =
+                        self.user_device_count + self.user_chip_count + self.user_article_count;
+                    if total_user == 0 && self.user_data_errors.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "None loaded. Drop devices.json, chips.json, cse-db.json or knowledge/*.md files into the BCF settings folder to add your own machines, chips and guides — yours win on a name clash.",
+                            )
+                            .size(10.5)
+                            .color(ui_kit::MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Your files: {} machine(s), {} chip(s), {} guide(s) merged over the built-in library.",
+                                self.user_device_count, self.user_chip_count, self.user_article_count
+                            ))
+                            .size(10.5)
+                            .color(ui_kit::MUTED),
+                        );
+                        for e in self.user_data_errors.iter().take(5) {
+                            ui.label(egui::RichText::new(e).size(10.5).color(BAD));
+                        }
+                    }
+                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -2274,6 +3040,30 @@ impl App {
                 Cmd::CheckUpdates,
                 "update upgrade new version github".into(),
             ),
+            (
+                "Save workspace session",
+                "",
+                Cmd::SaveSession,
+                "session save workspace notes restore".into(),
+            ),
+            (
+                "Load workspace session",
+                "",
+                Cmd::LoadSession,
+                "session load workspace restore open".into(),
+            ),
+            (
+                "Undo last edit",
+                "Ctrl Z",
+                Cmd::Undo,
+                "undo revert edit back".into(),
+            ),
+            (
+                "Redo last edit",
+                "Ctrl Shift Z",
+                Cmd::Redo,
+                "redo repeat edit forward".into(),
+            ),
         ];
         for tab in Tab::ALL {
             v.push((tab.label(), "", Cmd::Go(tab), tab.keywords().to_string()));
@@ -2306,15 +3096,23 @@ impl App {
                 }
             }
             Cmd::SaveReport => {
-                let text = self.image.as_ref().map(report::image_report);
+                let kind = self.current_report_kind();
+                let text = self
+                    .image
+                    .as_ref()
+                    .map(|img| report::image_report_kind(img, kind));
                 if let Some(text) = text {
-                    let p = report_path(&self.save_input);
+                    let p = report_path_for(&self.save_input, kind);
                     self.save_bytes(&p, text.as_bytes(), "report");
                 } else {
                     self.toast("Open a firmware image first.");
                 }
             }
             Cmd::Settings => self.settings_open = true,
+            Cmd::SaveSession => self.open_picker(PickFor::SessionSave),
+            Cmd::LoadSession => self.open_picker(PickFor::SessionLoad),
+            Cmd::Undo => self.do_undo(),
+            Cmd::Redo => self.do_redo(),
             Cmd::CheckUpdates => self.start_update_check(ctx, true),
             Cmd::ToggleTheme => self.appearance.dark = !self.appearance.dark,
             Cmd::ToggleMotion => self.appearance.motion = !self.appearance.motion,
@@ -2370,7 +3168,11 @@ impl App {
             .frame(egui::Frame::window(&ctx.style()).inner_margin(egui::Margin::symmetric(14, 12)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Jump to").strong().color(ACCENT));
+                    ui.label(
+                        egui::RichText::new("Jump to")
+                            .strong()
+                            .color(ui_kit::accent()),
+                    );
                     ui.label(
                         egui::RichText::new("Ctrl K")
                             .size(10.0)
@@ -2452,13 +3254,17 @@ fn logo_widget(ui: &mut egui::Ui, animations: bool) {
     );
     let p = ui.painter();
     if t > 0.0 {
-        p.rect_filled(rect.expand(3.0 * t), 9, ACCENT.gamma_multiply(0.12 * t));
+        p.rect_filled(
+            rect.expand(3.0 * t),
+            9,
+            ui_kit::accent().gamma_multiply(0.12 * t),
+        );
     }
-    p.rect_filled(rect, 7, ACCENT_DIM);
+    p.rect_filled(rect, 7, ui_kit::accent_dim());
     p.rect_stroke(
         rect,
         7,
-        egui::Stroke::new(1.2 + 0.8 * t, ACCENT),
+        egui::Stroke::new(1.2 + 0.8 * t, ui_kit::accent()),
         egui::StrokeKind::Inside,
     );
     let y = rect.top() + 6.0;
@@ -2467,7 +3273,7 @@ fn logo_widget(ui: &mut egui::Ui, animations: bool) {
             egui::pos2(rect.left() + 7.0, y),
             egui::pos2(rect.right() - 7.0, y),
         ],
-        egui::Stroke::new(1.0, ACCENT.gamma_multiply(0.55)),
+        egui::Stroke::new(1.0, ui_kit::accent().gamma_multiply(0.55)),
     );
     p.text(
         rect.center() + egui::vec2(0.0, 3.0),
@@ -2517,7 +3323,11 @@ impl App {
         let recent = self.recent.clone();
         if !recent.is_empty() {
             ui.add_space(14.0);
-            ui.label(egui::RichText::new("Recent files").strong().color(ACCENT));
+            ui.label(
+                egui::RichText::new("Recent files")
+                    .strong()
+                    .color(ui_kit::accent()),
+            );
             let mut open_recent: Option<PathBuf> = None;
             for path in &recent {
                 let name = path
@@ -2550,7 +3360,7 @@ impl App {
 
         ui.add_space(14.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("What BCF does").strong().color(ACCENT));
+            ui.label(egui::RichText::new("What BCF does").strong().color(ui_kit::accent()));
             ui.label("• Detects the image type and maps Intel descriptor regions.");
             ui.label("• Parses UEFI firmware volumes and files, with checksums.");
             ui.label("• Extracts any region to its own file, and compares two images byte by byte.");
@@ -2630,7 +3440,7 @@ impl App {
 
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(name).size(22.0).strong());
-                ui.label(egui::RichText::new(identity).color(ACCENT));
+                ui.label(egui::RichText::new(identity).color(ui_kit::accent()));
             });
             ui.add_space(6.0);
 
@@ -2649,7 +3459,7 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(value).strong().color(ACCENT));
+                                ui.label(egui::RichText::new(value).strong().color(ui_kit::accent()));
                                 ui.label(
                                     egui::RichText::new(label).size(9.5).color(MUTED),
                                 );
@@ -2657,6 +3467,54 @@ impl App {
                         });
                 }
             });
+
+            // Plain-language verdict (beginner first): what this file is,
+            // whether editing looks safe, and where to go next.
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(ui_kit::accent().gamma_multiply(0.10))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("In short")
+                            .strong()
+                            .color(ui_kit::accent()),
+                    );
+                    ui.label(format!("BCF reads this file as: {platform}."));
+                    if !protections.is_empty() {
+                        ui.label(
+                            "It looks like a protected machine (signed firmware): edits may be rejected or automatically reverted. Keep a verified backup before changing anything.",
+                        );
+                    }
+                    if warnings.is_empty() {
+                        ui.label(
+                            "Layout check: no problems found — every area inside fits the file.",
+                        );
+                    } else {
+                        ui.label(format!(
+                            "Layout check: {} thing(s) to look at below before you edit.",
+                            warnings.len()
+                        ));
+                    }
+                    ui.label(
+                        "Next steps: look at Regions to see each area, then Compare your edited copy against the backup before flashing anything.",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Regions").clicked() {
+                            self.tab = Tab::Regions;
+                        }
+                        if ui.small_button("Volumes").clicked() {
+                            self.tab = Tab::Volumes;
+                        }
+                        if ui.small_button("Compare with backup").clicked() {
+                            self.tab = Tab::Compare;
+                        }
+                        if ui.small_button("Learn the basics").clicked() {
+                            self.tab = Tab::Learn;
+                        }
+                    });
+                });
 
             if !protections.is_empty() {
                 ui.add_space(10.0);
@@ -2681,7 +3539,7 @@ impl App {
 
             if !vendor_rows.is_empty() {
                 ui.add_space(10.0);
-                ui.label(egui::RichText::new("Vendor BIOS info").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Vendor BIOS info").strong().color(ui_kit::accent()));
                 egui::Grid::new("vendor_info")
                     .num_columns(2)
                     .striped(true)
@@ -2700,7 +3558,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Locks & protections detected (detection only)")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.label(
                     "BCF reports what it found and the legitimate owner route. It never reads secret values, generates codes, or removes locks/enrollment/persistence — detection and guidance is the ceiling here.",
@@ -2721,7 +3579,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Region map — hover to inspect, click to select")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 let clicked = ui_kit::region_bar(
                     ui,
@@ -2819,7 +3677,7 @@ impl App {
             }
             if !notes.is_empty() {
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("Notes").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Notes").strong().color(ui_kit::accent()));
                 for n in &notes {
                     ui.label(format!("• {n}"));
                 }
@@ -2831,7 +3689,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Device families that use this chip size")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for d in matches.iter().take(8) {
@@ -2861,7 +3719,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Flash chips that could hold this image")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.horizontal_wrapped(|ui| {
                     for c in chip_matches.iter().take(6) {
@@ -2904,6 +3762,7 @@ impl App {
                         .desired_width(520.0)
                         .hint_text("report path (.md)"),
                 );
+                self.ui_report_kind_picker(ui);
                 if ui.button("Save report").clicked() {
                     do_save = true;
                 }
@@ -2919,8 +3778,9 @@ impl App {
                 }
             });
             if do_save {
-                let p = report_path(&self.save_input);
-                let text = report::image_report(self.image.as_ref().unwrap());
+                let kind = self.current_report_kind();
+                let p = report_path_for(&self.save_input, kind);
+                let text = report::image_report_kind(self.image.as_ref().unwrap(), kind);
                 let bytes = text.into_bytes();
                 self.save_bytes(&p, &bytes, "report");
             }
@@ -3240,6 +4100,61 @@ impl App {
                 self.open_picker(PickFor::Compare);
             }
         });
+        // Optional third image (Sprint O1): pairwise A–B / A–C / B–C counts.
+        ui.horizontal(|ui| {
+            ui.label("C (optional):");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.compare_third_input)
+                    .desired_width(460.0)
+                    .hint_text("/path/to/third.bin"),
+            );
+            if ui.button("Load").clicked() && !self.compare_third_input.trim().is_empty() {
+                let p = PathBuf::from(self.compare_third_input.trim());
+                self.open_compare_third(&p);
+            }
+            if ui.button("Browse…").clicked() {
+                self.open_picker(PickFor::CompareThird);
+            }
+            if self.compare_third_image.is_some() && ui.button("Clear C").clicked() {
+                self.compare_third_image = None;
+                self.compare_third_input.clear();
+            }
+        });
+        if let (Some(a), Some(b), Some(c)) =
+            (&self.image, &self.compare_image, &self.compare_third_image)
+        {
+            let tw = firmware::three_way(a, b, c);
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "Three-way: A–B {} bytes differ · A–C {} · B–C {}",
+                    tw.ab_changed, tw.ac_changed, tw.bc_changed
+                ))
+                .strong(),
+            );
+            if !tw.regions.is_empty() {
+                egui::Grid::new("three_way_regions")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([10.0, 3.0])
+                    .show(ui, |ui| {
+                        for h in ["Region (from A)", "A–B", "A–C", "B–C"] {
+                            ui.label(egui::RichText::new(h).strong());
+                        }
+                        ui.end_row();
+                        for r in &tw.regions {
+                            ui.label(&r.name);
+                            ui.label(format!("{}", r.ab));
+                            ui.label(format!("{}", r.ac));
+                            ui.label(format!("{}", r.bc));
+                            ui.end_row();
+                        }
+                    });
+            }
+            for line in &tw.lines {
+                ui.label(egui::RichText::new(line).color(WARN));
+            }
+        }
         ui.add_space(8.0);
         let mut save_diff = false;
         let mut pick_block: Option<usize> = None;
@@ -3325,7 +4240,7 @@ impl App {
                             ui.label(format!("0x{:08X}", span.start));
                             ui.label(format!("{} bytes", span.len));
                             if !span.label.is_empty() {
-                                ui.label(egui::RichText::new(&span.label).color(ACCENT));
+                                ui.label(egui::RichText::new(&span.label).color(ui_kit::accent()));
                             }
                         });
                         if let (Some(a), Some(b)) = (&self.image, &self.compare_image) {
@@ -3382,18 +4297,26 @@ impl App {
                     });
             }
             ui.add_space(6.0);
-            if ui.button("Save comparison report (.md)").clicked() {
-                save_diff = true;
-            }
+            ui.horizontal(|ui| {
+                self.ui_report_kind_picker(ui);
+                if ui.button("Save comparison report").clicked() {
+                    save_diff = true;
+                }
+            });
         }
         if let Some(idx) = pick_block {
             self.selected_block = Some(idx);
         }
         if save_diff {
+            let kind = self.current_report_kind();
+            let ext = match kind {
+                report::ReportKind::Markdown => "md",
+                report::ReportKind::Html => "html",
+            };
             let payload = match (&self.image, &self.compare_image, &self.diff) {
                 (Some(a), Some(b), Some(diff)) => Some((
-                    PathBuf::from(suggested_output(&a.path, "-compare")).with_extension("md"),
-                    report::diff_report(a, b, diff),
+                    PathBuf::from(suggested_output(&a.path, "-compare")).with_extension(ext),
+                    report::diff_report_kind(a, b, diff, kind),
                 )),
                 _ => None,
             };
@@ -3413,7 +4336,7 @@ impl App {
 
             ui.add_space(10.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Management Engine cleanup").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Management Engine cleanup").strong().color(ui_kit::accent()));
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut self.me_mode, repair::MeMode::Disable, "Disable (HAP bit)");
                     ui.selectable_value(&mut self.me_mode, repair::MeMode::Erase, "Erase region");
@@ -3454,6 +4377,7 @@ impl App {
                     .add_enabled(!gate, egui::Button::new("Build ME-cleaned image"))
                     .clicked()
                 {
+                    self.push_undo("ME/TXE cleanup");
                     let img = self.image.as_ref().unwrap();
                     let out = repair::clean_me(img, self.me_mode);
                     let msg = out.summary.clone();
@@ -3464,7 +4388,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Clear a forgotten BIOS password").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Clear a forgotten BIOS password").strong().color(ui_kit::accent()));
                 ui.horizontal(|ui| {
                     if ui.button("Scan for password areas").clicked() {
                         let hits = self
@@ -3476,6 +4400,7 @@ impl App {
                         self.password_hits = hits;
                     }
                     if ui.button("Build password-cleared image").clicked() {
+                        self.push_undo("Clear BIOS password/NVRAM");
                         let img = self.image.as_ref().unwrap();
                         let out = repair::clear_passwords(img);
                         let msg = out.summary.clone();
@@ -3514,7 +4439,11 @@ impl App {
         ui.separator();
         let changed = out.changed;
         {
-            ui.label(egui::RichText::new(heading).strong().color(ACCENT));
+            ui.label(
+                egui::RichText::new(heading)
+                    .strong()
+                    .color(ui_kit::accent()),
+            );
             ui.label(&out.summary);
             if !out.changes.is_empty() {
                 ui.label(format!(
@@ -3580,17 +4509,43 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(2.0);
             ui.label(
-                egui::RichText::new("What do you want to do?")
+                egui::RichText::new(i18n::t(self.lang(), "home.heading"))
                     .size(25.0)
                     .strong(),
             );
             ui.label(
-                egui::RichText::new(
-                    "Pick a job below. Every change is written to a new file; the file you opened is never modified.",
-                )
+                egui::RichText::new(i18n::t(self.lang(), "home.sub"))
                 .size(12.5)
                 .color(MUTED),
             );
+            ui.add_space(8.0);
+
+            // Workspace session (Sprint N2): paths + hashes + notes only.
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new(i18n::t(self.lang(), "home.session")).strong().color(ui_kit::accent()));
+                ui.label("Save which files are open (paths and SHA-256 hashes only — never firmware bytes), your notes, and the current screen, then restore it later in one click. Changed files are flagged on load.");
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t(self.lang(), "home.save_workspace")).clicked() {
+                        self.open_picker(PickFor::SessionSave);
+                    }
+                    if ui.button(i18n::t(self.lang(), "home.load_workspace")).clicked() {
+                        self.open_picker(PickFor::SessionLoad);
+                    }
+                    let undo = self.edit_stack.depth().0;
+                    let redo = self.edit_stack.depth().1;
+                    ui.label(
+                        egui::RichText::new(format!("Undo steps available: {undo} · Redo: {redo}"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                });
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.notes)
+                        .desired_width(640.0)
+                        .desired_rows(2)
+                        .hint_text("Workspace notes (saved inside the session file)…"),
+                );
+            });
             ui.add_space(8.0);
 
             if let Some(img) = &self.image {
@@ -3598,12 +4553,12 @@ impl App {
                 let id = img.identity();
                 let size = firmware::format_size(img.size());
                 egui::Frame::new()
-                    .fill(ACCENT.gamma_multiply(0.12))
+                    .fill(ui_kit::accent().gamma_multiply(0.12))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Open now").strong().color(ACCENT));
+                            ui.label(egui::RichText::new("Open now").strong().color(ui_kit::accent()));
                             ui.label(egui::RichText::new(format!("{name} · {id} · {size}")).size(12.0));
                             if ui.small_button("Overview").clicked() {
                                 self.tab = Tab::Overview;
@@ -3737,9 +4692,9 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 for (n, label) in [
-                    (devices::DEVICES.len(), "machine families"),
-                    (chips::CHIPS.len(), "flash chips"),
-                    (knowledge::ARTICLES.len(), "guide articles"),
+                    (self.all_devices.len(), "machine families"),
+                    (self.all_chips.len(), "flash chips"),
+                    ((knowledge::ARTICLES.len() + self.user_article_count), "guide articles"),
                 ] {
                     egui::Frame::new()
                         .fill(ui.visuals().faint_bg_color)
@@ -3802,7 +4757,7 @@ impl App {
                             path.display()
                         ))
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                     );
                     ui.label("The folder watcher (Settings → Online features) spotted this file. Nothing was executed or imported — choose what to do with it:");
                     ui.horizontal(|ui| {
@@ -3829,7 +4784,7 @@ impl App {
 
             // Vendor support pages (browser opens only).
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Vendor support pages").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Vendor support pages").strong().color(ui_kit::accent()));
                 ui.label("These open the maker's page in your browser. BCF adds nothing to the visit except the page address.");
                 let pages_ok = self.online_settings.can_open_vendor_pages();
                 ui.add_space(4.0);
@@ -3912,7 +4867,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Microsoft Update Catalog")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.label("BCF opens the catalog's public search page in your browser (the catalog's download service needs a browser session, and BCF won't scrape around it). Copy the download link from the catalog page into the box below.");
                 ui.horizontal(|ui| {
@@ -3939,7 +4894,7 @@ impl App {
                 ui.label(
                     egui::RichText::new("Download a file link")
                         .strong()
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                 );
                 ui.label("Paste an https:// link (from a vendor page or the catalog), choose where to save it, then Download. BCF shows the SHA-256 afterwards so you can check it against the maker's published hash. The file is never run automatically.");
                 ui.add(
@@ -4065,7 +5020,7 @@ impl App {
                         ui.label(
                             egui::RichText::new("Files unpacked from the cabinet (MSZIP/stored)")
                                 .strong()
-                                .color(ACCENT),
+                                .color(ui_kit::accent()),
                         );
                         ui.label(
                             "Decoded offline from the cabinet in this package. Nothing was executed. Save a file, then open it here to inspect it."
@@ -4103,7 +5058,7 @@ impl App {
                         ui.label(
                             egui::RichText::new("Intel BIOS Guard script (read-only listing)")
                                 .strong()
-                                .color(ACCENT),
+                                .color(ui_kit::accent()),
                         );
                         ui.label("Decoded from the PFAT script component(s) in this package. This view is read-only: BCF never edits or re-signs a BIOS Guard script, and parameter words are shown exactly as stored.");
                         for script in self.stock_guard_scripts.clone() {
@@ -4201,7 +5156,7 @@ impl App {
                                 b.offset,
                                 firmware::format_size(b.len)
                             ))
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                         );
                     }
 
@@ -4248,7 +5203,7 @@ impl App {
             } else {
                 ui.add_space(10.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new("How to use it").strong().color(ACCENT));
+                    ui.label(egui::RichText::new("How to use it").strong().color(ui_kit::accent()));
                     ui.label("1. Download the update file from the machine maker's support page.");
                     ui.label("2. Drag the file onto the BCF window, or use Browse above.");
                     ui.label("3. Pick the raw image candidate, save it, then open it on the Overview screen.");
@@ -4292,7 +5247,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Network MAC address").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Network MAC address").strong().color(ui_kit::accent()));
                 ui.label("Write a MAC into the GbE region. Use only an address assigned to the machine's owner.");
                 ui.horizontal(|ui| {
                     ui.add(
@@ -4317,7 +5272,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Replace text in place").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Replace text in place").strong().color(ui_kit::accent()));
                 ui.label("For serials and short identity values. The replacement must be the same length or shorter; the image keeps its size.");
                 ui.horizontal(|ui| {
                     ui.add(
@@ -4331,6 +5286,7 @@ impl App {
                             .hint_text("new text"),
                     );
                     if ui.button("Replace text").clicked() {
+                        self.push_undo("Text replace");
                         let out = self.image.as_ref().map(|img| {
                             edit::replace_text(img, &self.find_input, &self.replace_input)
                         });
@@ -4345,7 +5301,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Import or replace a region").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Import or replace a region").strong().color(ui_kit::accent()));
                 ui.label("Put a raw region, or the matching region from another image, back into this one.");
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_label("Region")
@@ -4371,6 +5327,7 @@ impl App {
                             .hint_text("donor file: raw region or full image"),
                     );
                     if ui.button("Replace region").clicked() {
+                        self.push_undo("Replace region");
                         let p = PathBuf::from(self.import_input.trim());
                         match std::fs::read(&p) {
                             Ok(bytes) => {
@@ -4399,7 +5356,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Resize / pad to a chip size").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Resize / pad to a chip size").strong().color(ui_kit::accent()));
                 ui.label(format!("This image is {}. Growing pads with 0xFF; shrinking removes bytes from the end.", firmware::format_size(img_size)));
                 ui.horizontal(|ui| {
                     ui.add(
@@ -4408,6 +5365,7 @@ impl App {
                             .hint_text("size in MB"),
                     );
                     if ui.button("Resize").clicked() {
+                        self.push_undo("Resize image");
                         if let Ok(mb) = self.pad_input.trim().parse::<usize>() {
                             let out = self.image.as_ref().map(|img| edit::pad_to(img, mb * 1024 * 1024));
                             if let Some(out) = out {
@@ -4421,6 +5379,7 @@ impl App {
                     }
                     for mb in [1usize, 2, 4, 8, 16, 32] {
                         if ui.small_button(format!("{mb} MB")).clicked() {
+                            self.push_undo("Resize image");
                             self.pad_input = mb.to_string();
                             let out = self.image.as_ref().map(|img| edit::pad_to(img, mb * 1024 * 1024));
                             if let Some(out) = out {
@@ -4435,7 +5394,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Checksums and capsule").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Checksums and capsule").strong().color(ui_kit::accent()));
                 ui.horizontal(|ui| {
                     if ui.button("Rebuild firmware-volume checksums").clicked() {
                         let out = self.image.as_ref().map(edit::fix_fv_checksums);
@@ -4469,7 +5428,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("New blank image or split dump").strong().color(ACCENT));
+                ui.label(egui::RichText::new("New blank image or split dump").strong().color(ui_kit::accent()));
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.blank_input)
@@ -4507,7 +5466,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Two-chip boards (region-aware)").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Two-chip boards (region-aware)").strong().color(ui_kit::accent()));
                 ui.label("Split at a descriptor-region boundary instead of equal halves, save one file per region, or join two chip files back together. Every output is a new file.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Split into two chips by region").clicked() {
@@ -4587,7 +5546,7 @@ impl App {
 
             ui.add_space(6.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("ME / TXE region").strong().color(ACCENT));
+                ui.label(egui::RichText::new("ME / TXE region").strong().color(ui_kit::accent()));
                 ui.label("Inspect the Intel Management Engine or TXE partition table, then replace the whole region with a donor from a matching machine.");
                 if ui.button("Inspect ME / TXE region").clicked() {
                     self.me_info = self.image.as_ref().and_then(toolkit::analyze_me);
@@ -4637,7 +5596,7 @@ impl App {
                                 me.cse_svn.map(|v| v.to_string()).unwrap_or_else(|| "unknown".to_string()),
                                 me.manifest_offset.map(|o| format!("0x{o:08X}")).unwrap_or_else(|| "unknown".to_string()),
                             ))
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                         );
                     }
                     if let Some(manifest) = &self.cse_manifest_full {
@@ -4646,7 +5605,7 @@ impl App {
                                 "Marketing name: {}",
                                 manifest.marketing_label(&self.cse_db)
                             ))
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                         );
                     }
                     if let Some(img) = &self.image {
@@ -4817,7 +5776,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("PCI option ROMs").strong().color(ACCENT));
+                ui.label(egui::RichText::new("PCI option ROMs").strong().color(ui_kit::accent()));
                 ui.label("Scan the BIOS region for legacy PCI expansion ROMs (55 AA signature + PCIR header): vendor/device IDs, class code, size and checksum. Extraction saves the ROM bytes exactly as they appear.");
                 if ui.button("Scan for option ROMs").clicked() {
                     self.oroms = self
@@ -4871,7 +5830,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("EC / system BIOS split").strong().color(ACCENT));
+                ui.label(egui::RichText::new("EC / system BIOS split").strong().color(ui_kit::accent()));
                 ui.label("Find where a combined dump stops being embedded-controller firmware and starts being the system BIOS.");
                 if ui.button("Find split points").clicked() {
                     let found = self
@@ -4967,7 +5926,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("NVRAM / BIOS settings").strong().color(ACCENT));
+                ui.label(egui::RichText::new("NVRAM / BIOS settings").strong().color(ui_kit::accent()));
                 ui.label("Clearing the variable store resets setup settings and can remove a stored setup password. It does not change the main firmware code.");
                 if ui.button("Find NVRAM variables").clicked() {
                     self.nvram = self
@@ -5008,7 +5967,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("UEFI settings store (VSS)").strong().color(ACCENT));
+                ui.label(egui::RichText::new("UEFI settings store (VSS)").strong().color(ui_kit::accent()));
                 ui.label("Structured view of the Aptio VSS variable store: named variables with GUIDs. Clearing by name touches only that variable; the blind NVRAM clear above and the password heuristic in Fix remain as labelled fallbacks.");
                 if ui.button("List VSS variables").clicked() {
                     self.vss_stores = self
@@ -5049,6 +6008,7 @@ impl App {
                             .hint_text("variable name, e.g. Setup"),
                     );
                     if ui.button("Clear variable by name").clicked() {
+                        self.push_undo("Clear VSS variable");
                         let name = self.vss_name_input.trim().to_string();
                         if name.is_empty() {
                             self.log("Enter a variable name first (List shows the names in this image).".to_string());
@@ -5062,7 +6022,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Back up / restore the whole settings store").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Back up / restore the whole settings store").strong().color(ui_kit::accent()));
                 ui.label("Export saves the raw store bytes plus a small sidecar text file recording where the store lives. Restore writes an exported store back at the same store offset into a new copy — sizes must match exactly. This backs up your own settings; only do this on hardware you own.");
                 let mut export_store_at: Option<usize> = None;
                 for (i, store) in self.vss_stores.clone().iter().enumerate() {
@@ -5113,6 +6073,7 @@ impl App {
                     }
                 });
                 if ui.button("Restore exported store into a copy").clicked() {
+                    self.push_undo("Restore VSS store");
                     let p = PathBuf::from(self.vss_import_input.trim().to_string());
                     match std::fs::read(&p) {
                         Err(e) => self.log(format!("Could not read {}: {e}", p.display())),
@@ -5141,7 +6102,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Windows OEM key backup").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Windows OEM key backup").strong().color(ui_kit::accent()));
                 ui.label("Find the ACPI MSDM table. Saving it keeps the machine's original OEM key before a chip is replaced.");
                 if ui.button("Find MSDM key table").clicked() {
                     self.msdm = self.image.as_ref().and_then(toolkit::find_msdm);
@@ -5187,7 +6148,7 @@ impl App {
                     ui.label(
                         egui::RichText::new("Restore your own key")
                             .strong()
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                     );
                     ui.label("Paste YOUR OWN Windows product key (AAAAA-BBBBB-CCCCC-DDDDD-EEEEE). BCF writes it only when this MSDM table already has a readable text slot, repairs the table checksum, and saves a NEW image for you to review in Compare. If the table stores the key only as raw binary data, BCF explains that and changes nothing.");
                     ui.horizontal(|ui| {
@@ -5218,7 +6179,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Identity / DMI data").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Identity / DMI data").strong().color(ui_kit::accent()));
                 ui.label("Find serial numbers, model names and UUIDs. To change one, use Create → Replace text with an equal-length value.");
                 if ui.button("Find identity data").clicked() {
                     self.identity = self
@@ -5251,7 +6212,7 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.separator();
-                ui.label(egui::RichText::new("Structured SMBIOS tables").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Structured SMBIOS tables").strong().color(ui_kit::accent()));
                 ui.label("Parsed by structure type (0 BIOS, 1 System, 2 Board, 3 Chassis, 17 Memory…), instead of plain text search.");
                 if ui.button("Parse SMBIOS tables").clicked() {
                     self.smbios_info = self.image.as_ref().and_then(|img| smbios::parse(&img.data));
@@ -5281,7 +6242,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Copy identity from another dump (DMI transplant)").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Copy identity from another dump (DMI transplant)").strong().color(ui_kit::accent()));
                 ui.label("Copy identity fields (serial, UUID, product/SKU, asset tag…) from a source dump into a NEW copy of the open image. Only equal-length fields are copied in place; the source file is never modified. Use only on hardware you own or service — a transplanted identity that disagrees with the board's own markings can fail warranty or activation checks.");
                 let protections: Vec<String> = self
                     .image
@@ -5380,6 +6341,7 @@ impl App {
                         do_copy = true;
                     }
                     if do_copy {
+                        self.push_undo("Copy identity fields (transplant)");
                         let picked = self.transplant_selected.clone();
                         let ec_picked = self.transplant_ec_selected.clone();
                         let source = self.transplant_source_data.clone();
@@ -5418,6 +6380,125 @@ impl App {
                             });
                     }
                 }
+            });
+
+            // Batch operations (Sprint N3): folder-wide analysis,
+            // compare-every-file against the open image, and extracting
+            // one region or blob kind from many files at once. Runs on a
+            // background thread with progress in the summary line and a
+            // Cancel button; every output is a new, collision-safe file.
+            ui.add_space(8.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new("Batch tools — work on a whole folder").strong().color(ui_kit::accent()));
+                ui.label("Analyse every firmware-like file in a folder, compare each one against the image you have open, or extract the same region (or blob kind) from many files into one output folder.");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_dir_input)
+                            .desired_width(340.0)
+                            .hint_text("folder with .bin/.rom/.fd/.cap files…"),
+                    );
+                    if ui.button("Browse…").clicked() {
+                        self.open_picker(PickFor::BatchDir);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let running = self.batch_running;
+                    if ui.add_enabled(!running, egui::Button::new("Analyse folder")).clicked() {
+                        self.start_batch("analyze");
+                    }
+                    if ui
+                        .add_enabled(!running && self.image.is_some(), egui::Button::new("Compare all vs open image"))
+                        .on_hover_text("Uses the currently open image as the reference")
+                        .clicked()
+                    {
+                        self.start_batch("compare");
+                    }
+                    if running {
+                        ui.label("Working…");
+                        if ui.button("Cancel").clicked() {
+                            self.batch_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+                if !self.batch_summary.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&self.batch_summary)
+                            .size(12.0)
+                            .color(if self.batch_running { WARN } else { MUTED }),
+                    );
+                }
+                if !self.batch_rows.is_empty() {
+                    let mut export_csv = false;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} file(s) analysed", self.batch_rows.len()))
+                                .strong(),
+                        );
+                        if ui.button("Export CSV…").clicked() {
+                            export_csv = true;
+                        }
+                    });
+                    let rows = &self.batch_rows;
+                    egui::ScrollArea::vertical()
+                        .id_salt("batch_table")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("batch_rows")
+                                .num_columns(5)
+                                .striped(true)
+                                .spacing([10.0, 3.0])
+                                .show(ui, |ui| {
+                                    for h in ["File", "Size", "Platform", "Regions / volumes", "Changed vs open"] {
+                                        ui.label(egui::RichText::new(h).strong());
+                                    }
+                                    ui.end_row();
+                                    for r in rows.iter().take(300) {
+                                        ui.label(&r.name);
+                                        ui.label(firmware::format_size(r.size));
+                                        ui.label(&r.platform);
+                                        ui.label(format!("{} / {}", r.regions, r.volumes));
+                                        ui.label(
+                                            r.changed_vs_reference
+                                                .map(|n| format!("{n} bytes"))
+                                                .unwrap_or_else(|| "—".to_string()),
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    if export_csv {
+                        self.open_picker(PickFor::BatchCsvSave);
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Batch extract").strong());
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_kind_input)
+                            .desired_width(180.0)
+                            .hint_text("region name, e.g. BIOS"),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.batch_out_input)
+                            .desired_width(300.0)
+                            .hint_text("output folder…"),
+                    );
+                    if ui
+                        .add_enabled(!self.batch_running, egui::Button::new("Extract from folder"))
+                        .clicked()
+                    {
+                        if self.batch_out_input.trim().is_empty() {
+                            self.toast("Choose an output folder for the extracted files first.");
+                        } else {
+                            self.start_batch("extract");
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("Output files never overwrite: a second copy gets a -1, -2… suffix. Files without that region are listed as skipped in the summary.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
             });
 
             self.ui_result(ui, "Last tool result", "tool output");
@@ -5490,7 +6571,7 @@ impl App {
                 })
                 .unwrap_or_default();
             for n in &overlay {
-                ui.label(egui::RichText::new(n).color(ACCENT).size(11.5));
+                ui.label(egui::RichText::new(n).color(ui_kit::accent()).size(11.5));
             }
             ui.add_space(4.0);
             let protections: Vec<String> = self
@@ -5525,7 +6606,7 @@ impl App {
                             egui::RichText::new(format!(
                                 "Selected byte at 0x{sel:08X} — currently {b:02X}."
                             ))
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                         );
                     }
                 }
@@ -5533,7 +6614,7 @@ impl App {
 
             ui.add_space(8.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new("Edit one byte").strong().color(ACCENT));
+                ui.label(egui::RichText::new("Edit one byte").strong().color(ui_kit::accent()));
                 ui.label("Click a byte above (or type its offset), enter the new value as hex (00–FF), then stage it. Nothing is applied until you review the list and confirm.");
                 let mut stage_clicked = false;
                 ui.horizontal(|ui| {
@@ -5764,7 +6845,7 @@ impl App {
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.device_vendor, String::new(), "All");
-                    for v in devices::vendors_present() {
+                    for v in devices::vendors_present_in(&self.all_devices) {
                         ui.selectable_value(&mut self.device_vendor, v.to_string(), v);
                     }
                 });
@@ -5788,7 +6869,7 @@ impl App {
                                 firmware::format_size(img.size())
                             ))
                             .size(10.5)
-                            .color(ACCENT),
+                            .color(ui_kit::accent()),
                         );
                     }
                 }
@@ -5799,7 +6880,7 @@ impl App {
         } else {
             Some(self.device_vendor.as_str())
         };
-        let mut results = devices::search(&self.device_query, vendor);
+        let mut results = devices::search_in(&self.all_devices, &self.device_query, vendor);
         if self.device_only_match {
             if let Some(img) = &self.image {
                 let size = img.size();
@@ -5846,7 +6927,7 @@ impl App {
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.chip_vendor, String::new(), "All");
-                    for v in chips::vendors_present() {
+                    for v in chips::vendors_present_in(&self.all_chips) {
                         ui.selectable_value(&mut self.chip_vendor, v.to_string(), v);
                     }
                 });
@@ -5879,7 +6960,7 @@ impl App {
                             names.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
                         ))
                         .size(10.5)
-                        .color(ACCENT),
+                        .color(ui_kit::accent()),
                     );
                 });
             }
@@ -5887,7 +6968,7 @@ impl App {
 
         ui.add_space(6.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("JEDEC ID lookup").strong().color(ACCENT));
+            ui.label(egui::RichText::new("JEDEC ID lookup").strong().color(ui_kit::accent()));
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.jedec_input)
@@ -5931,7 +7012,7 @@ impl App {
         } else {
             Some(self.chip_vendor.as_str())
         };
-        let mut results = chips::search(&self.chip_query, vendor);
+        let mut results = chips::search_in(&self.all_chips, &self.chip_query, vendor);
         if self.chip_only_match {
             if let Some(img) = &self.image {
                 let size = img.size();
@@ -5992,7 +7073,8 @@ impl App {
                 if !q.is_empty() && !label.to_lowercase().contains(&q) {
                     continue;
                 }
-                let families = devices::DEVICES
+                let families = self
+                    .all_devices
                     .iter()
                     .filter(|d| d.layout == layout)
                     .collect::<Vec<_>>();
@@ -6081,10 +7163,16 @@ impl App {
                 .filter(|a| knowledge::matches(a, &query))
                 .collect()
         };
-        let articles: Vec<(&str, &str, &'static str, &'static [&'static str])> = articles
+        let mut articles: Vec<(&str, &str, &'static str, &'static [&'static str])> = articles
             .iter()
             .map(|a| (a.category, a.title, a.summary, a.body))
             .collect();
+        // Your own .md guides from <config>/knowledge/, same filters.
+        for a in &self.user_articles {
+            if (category.is_empty() || category == a.category) && knowledge::matches(a, &query) {
+                articles.push((a.category, a.title, a.summary, a.body));
+            }
+        }
 
         ui.add_space(4.0);
         ui.label(
@@ -6097,7 +7185,7 @@ impl App {
                 egui::CollapsingHeader::new(format!("{category} — {title}"))
                     .id_salt(*title)
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(*summary).italics().color(ACCENT));
+                        ui.label(egui::RichText::new(*summary).italics().color(ui_kit::accent()));
                         ui.add_space(2.0);
                         for p in *body {
                             ui.label(*p);
@@ -6154,10 +7242,13 @@ impl App {
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for (n, label) in [
-                (devices::DEVICES.len(), "machine families"),
+                (self.all_devices.len(), "machine families"),
                 (devices::BIOS_MAKERS.len(), "BIOS makers"),
-                (chips::CHIPS.len(), "SPI flash chips"),
-                (knowledge::ARTICLES.len(), "guide articles"),
+                (self.all_chips.len(), "SPI flash chips"),
+                (
+                    (knowledge::ARTICLES.len() + self.user_article_count),
+                    "guide articles",
+                ),
                 (knowledge::GLOSSARY.len(), "glossary terms"),
             ] {
                 egui::Frame::new()
@@ -6166,7 +7257,11 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
-                            ui.label(egui::RichText::new(n.to_string()).strong().color(ACCENT));
+                            ui.label(
+                                egui::RichText::new(n.to_string())
+                                    .strong()
+                                    .color(ui_kit::accent()),
+                            );
                             ui.label(egui::RichText::new(label).size(9.5).color(MUTED));
                         });
                     });
@@ -6181,7 +7276,7 @@ impl App {
             ui.label(
                 egui::RichText::new("Keyboard shortcuts")
                     .strong()
-                    .color(ACCENT),
+                    .color(ui_kit::accent()),
             );
             egui::Grid::new("shortcuts")
                 .num_columns(2)
@@ -6194,7 +7289,7 @@ impl App {
                         ("Ctrl 1 … 9", "Jump to the first nine screens"),
                         ("Esc", "Close the current dialog or panel"),
                     ] {
-                        ui.label(egui::RichText::new(key).monospace().color(ACCENT));
+                        ui.label(egui::RichText::new(key).monospace().color(ui_kit::accent()));
                         ui.label(what);
                         ui.end_row();
                     }
@@ -6202,20 +7297,20 @@ impl App {
         });
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Licence and data").strong().color(ACCENT));
+            ui.label(egui::RichText::new("Licence and data").strong().color(ui_kit::accent()));
             ui.label("Released under the MIT licence: free to use, change and share, with the copyright notice kept.");
             ui.label(format!(
                 "Includes {} machine families, {} BIOS makers, {} flash chips and {} guide articles. All of it is built into the program and works offline. The only network use is the update check below: turn it off in Settings and BCF makes no network calls at all.",
-                devices::DEVICES.len(),
+                self.all_devices.len(),
                 devices::BIOS_MAKERS.len(),
-                chips::CHIPS.len(),
-                knowledge::ARTICLES.len()
+                self.all_chips.len(),
+                (knowledge::ARTICLES.len() + self.user_article_count)
             ));
             ui.label("No vendor firmware, keys, logos or private region libraries are bundled.");
         });
         ui.add_space(8.0);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("Updates").strong().color(ACCENT));
+            ui.label(egui::RichText::new("Updates").strong().color(ui_kit::accent()));
             ui.label(format!(
                 "You are using BCF v{}.",
                 env!("CARGO_PKG_VERSION")
@@ -6282,21 +7377,26 @@ fn kv_line(ui: &mut egui::Ui, k: &str, v: &str) {
     });
 }
 
-fn report_path(input: &str) -> PathBuf {
+/// Report output path with the extension matching the chosen kind.
+fn report_path_for(input: &str, kind: report::ReportKind) -> PathBuf {
+    let ext = match kind {
+        report::ReportKind::Markdown => "md",
+        report::ReportKind::Html => "html",
+    };
     let t = input.trim();
     if t.is_empty() {
-        return PathBuf::from("bcf-report.md");
+        return PathBuf::from(format!("bcf-report.{ext}"));
     }
     let mut p = PathBuf::from(t);
     if p.extension().is_none() {
-        p.set_extension("md");
-    } else if p.extension().and_then(|e| e.to_str()) != Some("md") {
+        p.set_extension(ext);
+    } else if p.extension().and_then(|e| e.to_str()) != Some(ext) {
         let stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "bcf-report".into());
         let parent = p.parent().map(|x| x.to_path_buf()).unwrap_or_default();
-        p = parent.join(format!("{stem}.md"));
+        p = parent.join(format!("{stem}.{ext}"));
     }
     p
 }
