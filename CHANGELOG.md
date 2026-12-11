@@ -1,9 +1,9 @@
 # Changelog
 
 What changed in each version. Newest first. The version in `Cargo.toml` and the
-release tag (`v1.3.0`) must match.
+release tag (`v1.4.0`) must match.
 
-## Unreleased — easier, more capable, more reachable
+## 1.4.0 — easier, more capable, more reachable
 
 **Easier first run**
 - Overview gains an *In short* verdict box: what the file is, whether it

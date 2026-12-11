@@ -46,18 +46,18 @@ BCF (**B**IOS **C**reator and **F**ixer) is a ground-up rewrite of a legacy Wind
 
 ## 📥 Downloads
 
-### Latest Release: `v1.3.0` — 2026 HP/Dell/Lenovo + CSME upgrade
+### Latest Release: `v1.4.0` — easier, more capable, more reachable
 
 | Platform | One-click download | Also available | Notes |
 |----------|--------------------|----------------|-------|
-| **Windows 10/11** (x64) | 📦 [`bcf-1.3.0-windows-x64-setup.exe`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64-setup.exe) — installer, double-click to install | [`bcf-1.3.0-windows-x64.exe`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64.exe) (portable, double-click to run) · [`bcf-1.3.0-windows-x64.zip`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-windows-x64.zip) | Per-user install (no admin), Start Menu + uninstall entry. Portable exe needs nothing at all. |
-| **macOS 11+** (Universal) | 💿 [`bcf-1.3.0-macos.dmg`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-macos.dmg) — disk image, double-click and drag to Applications | [`bcf-1.3.0-macos-universal.zip`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-macos-universal.zip) (contains `BCF.app`) | One universal binary: Intel + Apple Silicon. |
-| **Linux** (x86_64) | 🐧 [`bcf-1.3.0-linux-x64.AppImage`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-linux-x64.AppImage) — `chmod +x` once, then double-click | [`bcf-1.3.0-linux-x64.tar.gz`](https://github.com/mohaaw/bcf/releases/download/v1.3.0/bcf-1.3.0-linux-x64.tar.gz) | AppImage bundles the X11/Wayland libraries; only a GPU/OpenGL driver is taken from the host. No install, no root. |
+| **Windows 10/11** (x64) | 📦 [`bcf-1.4.0-windows-x64-setup.exe`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-windows-x64-setup.exe) — installer, double-click to install | [`bcf-1.4.0-windows-x64.exe`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-windows-x64.exe) (portable, double-click to run) · [`bcf-1.4.0-windows-x64.zip`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-windows-x64.zip) | Per-user install (no admin), Start Menu + uninstall entry. Portable exe needs nothing at all. |
+| **macOS 11+** (Universal) | 💿 [`bcf-1.4.0-macos.dmg`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-macos.dmg) — disk image, double-click and drag to Applications | [`bcf-1.4.0-macos-universal.zip`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-macos-universal.zip) (contains `BCF.app`) | One universal binary: Intel + Apple Silicon. |
+| **Linux** (x86_64) | 🐧 [`bcf-1.4.0-linux-x64.AppImage`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-linux-x64.AppImage) — `chmod +x` once, then double-click | [`bcf-1.4.0-linux-x64.tar.gz`](https://github.com/mohaaw/bcf/releases/download/v1.4.0/bcf-1.4.0-linux-x64.tar.gz) | AppImage bundles the X11/Wayland libraries; only a GPU/OpenGL driver is taken from the host. No install, no root. |
 
 > **Verify your download:** Check the `SHA256SUMS.txt` file attached to each release.
 > ```sh
 > sha256sum -c SHA256SUMS.txt  # Linux/macOS
-> Get-FileHash bcf-1.3.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
+> Get-FileHash bcf-1.4.0-windows-x64.zip -Algorithm SHA256  # Windows PowerShell
 > ```
 
 ### ⚠️ Unsigned Builds — What to Expect
