@@ -20,6 +20,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
       - name: Cache cargo
@@ -40,7 +42,7 @@ jobs:
         run: cargo test
       - name: Package portable zip
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          $version = "${{ inputs.tag || github.ref_name }}".TrimStart('v')
           $name = "bcf-$version-windows-x64"
           mkdir $name
           copy target\release\bcf.exe $name\
@@ -55,7 +57,7 @@ jobs:
           path: ${{ env.ARTIFACT }}
       - name: Standalone exe (double-click to run)
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          $version = "${{ inputs.tag || github.event.release.tag_name || github.ref_name }}".TrimStart('v')
           copy target\release\bcf.exe "bcf-$version-windows-x64.exe"
           echo "ARTIFACT=bcf-$version-windows-x64.exe" >> $env:GITHUB_ENV
       - name: Upload standalone exe
@@ -70,7 +72,7 @@ jobs:
           }
       - name: Build installer (setup exe)
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          $version = "${{ inputs.tag || github.event.release.tag_name || github.ref_name }}".TrimStart('v')
           $ws = "${{ github.workspace }}"
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "/DMySourceExe=$ws\target\release\bcf.exe" "/DMyIconFile=$ws\assets\bcf.ico" "/DMyLicenseFile=$ws\LICENSE" "/DMyReadmeFile=$ws\README.md" "/DMyNotesFile=$ws\packaging\windows\installer-notes.txt" /O"dist-installer" packaging\windows\bcf.iss
           ls dist-installer
@@ -82,7 +84,7 @@ jobs:
           if-no-files-found: error
       - name: Prepare SHA256
         run: |
-          $version = "${{ github.event.release.tag_name }}".TrimStart('v')
+          $version = "${{ inputs.tag || github.event.release.tag_name || github.ref_name }}".TrimStart('v')
           foreach ($f in @("bcf-$version-windows-x64.zip", "bcf-$version-windows-x64.exe")) {
             $sha = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
             echo "$sha *$f" >> SHA256SUMS.txt
@@ -128,7 +130,7 @@ jobs:
         run: cargo test
       - name: Create app bundle
         run: |
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           NAME="bcf-$VERSION-macos-universal"
           APP="$NAME/BCF.app"
@@ -145,7 +147,7 @@ jobs:
           echo "ARTIFACT=$NAME.zip" >> $GITHUB_ENV
       - name: Create disk image (.dmg)
         run: |
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           NAME="bcf-$VERSION-macos-universal"
           rm -rf dmg-staging && mkdir -p dmg-staging
@@ -207,7 +209,7 @@ jobs:
         run: cargo test
       - name: Package tarball
         run: |
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           NAME="bcf-$VERSION-linux-x64"
           mkdir -p "$NAME"
@@ -223,7 +225,7 @@ jobs:
       - name: Build AppImage (one-click)
         run: |
           SKIP_BUILD=1 ./scripts/build-appimage.sh
-          VERSION="${{ github.event.release.tag_name }}"
+          VERSION="${{ inputs.tag || github.event.release.tag_name || github.ref_name }}"
           VERSION="${VERSION#v}"
           mv "dist/BCF-${VERSION}-x86_64.AppImage" "bcf-${VERSION}-linux-x64.AppImage"
           chmod +x "bcf-${VERSION}-linux-x64.AppImage"
@@ -265,16 +267,20 @@ jobs:
       # BCF_SIGNING_KEY secret; when absent the release proceeds exactly
       # as before and must never fail because the key is missing.
       - name: Sign checksums (minisign, only if configured)
-        if: ${{ secrets.BCF_SIGNING_KEY != '' }}
         env:
           BCF_SIGNING_KEY: ${{ secrets.BCF_SIGNING_KEY }}
         run: |
+          if [ -z "$BCF_SIGNING_KEY" ]; then
+            echo "BCF_SIGNING_KEY not configured — skipping checksum signing (see docs/SIGNING.md)."
+            exit 0
+          fi
           printf '%s' "$BCF_SIGNING_KEY" | base64 -d > /tmp/minisign.key
           chmod 600 /tmp/minisign.key
           cargo install minisign --locked
           ~/.cargo/bin/minisign -S -s /tmp/minisign.key -x SHA256SUMS.txt.minisig -m SHA256SUMS.txt -t "timestamp:$(date +%s)"
           shred -u /tmp/minisign.key
           cat SHA256SUMS.txt.minisig
+          echo "SIGNED=1" >> "$GITHUB_ENV"
       - name: Upload to release
         uses: softprops/action-gh-release@v2
         with:
