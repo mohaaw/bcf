@@ -3,6 +3,13 @@ name: Publish a release
 on:
   release:
     types: [published]
+  # Manual rebuild: pick the release tag in the Actions UI (or gh workflow run).
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)build, e.g. v1.4.0"
+        required: true
+        type: string
 
 permissions:
   contents: write
