@@ -2475,10 +2475,12 @@ mod tests {
     #[test]
     fn analyze_32mb_synthetic_image_within_generous_bound() {
         // Sprint O3 timing smoke test: 32 MiB of synthetic descriptor +
-        // volume-shaped filler must analyse well within a generous bound
-        // (60 s even in a debug build), asserting completion only — no
-        // flaky performance claim. Elapsed time is printed for the
-        // before/after record in the sprint report.
+        // volume-shaped filler must analyse well within a generous bound,
+        // asserting completion only — no flaky performance claim. The bound
+        // is deliberately loose (300 s): shared CI runners vary widely
+        // (macos-latest debug builds measured ~108 s), and a failure here
+        // must mean "infinite loop", not "slow runner". Elapsed time is
+        // printed for the before/after record in the sprint report.
         let mut data = vec![0xFFu8; 32 * 1024 * 1024];
         data[0x10..0x14].copy_from_slice(&0x0FF0_A55Au32.to_le_bytes());
         let started = std::time::Instant::now();
@@ -2486,8 +2488,8 @@ mod tests {
         let elapsed = started.elapsed();
         assert_eq!(img.size(), 32 * 1024 * 1024);
         assert!(
-            elapsed.as_secs() < 60,
-            "32 MiB analysis took {elapsed:?}, expected well under 60 s"
+            elapsed.as_secs() < 300,
+            "32 MiB analysis took {elapsed:?}, expected well under 300 s"
         );
         eprintln!("32 MiB synthetic analyze: {elapsed:?}");
     }
